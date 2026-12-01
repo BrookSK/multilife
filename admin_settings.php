@@ -1194,24 +1194,66 @@ foreach ($sections as $sectionTitle => $sectionData) {
         
         // ---- Integração em uso: Baileys / Evolution / API oficial (app/whatsapp_provider.php) ----
         $waProv = wa_provider();
+        $waProvGroupsSet = strtolower(trim((string)($settings['whatsapp.provider_groups'] ?? '')));
+        $waProvGroupsSet = isset(WA_PROVIDERS[$waProvGroupsSet]) && $waProvGroupsSet !== $waProv ? $waProvGroupsSet : '';
+        $waProvGroups = $waProvGroupsSet !== '' ? $waProvGroupsSet : $waProv;
+        $waInUse = array_values(array_unique([$waProv, $waProvGroups]));
         echo '<div class="formSection" id="waProviderBox">';
         echo '<div class="formSectionTitle">Integração do WhatsApp</div>';
-        echo '<div style="font-size:13px;color:hsl(var(--muted-foreground));line-height:1.6;margin-bottom:12px">Escolha por onde o sistema envia e recebe as mensagens. A troca vale para tudo (chat, captação, avisos automáticos, grupos). '
-            . 'Os números de uma integração não passam para a outra: na API oficial eles são cadastrados na tela própria; no Baileys e na Evolution, conectados pelo QR Code.</div>';
+        echo '<div style="font-size:13px;color:hsl(var(--muted-foreground));line-height:1.6;margin-bottom:12px">Escolha por onde o sistema envia e recebe as mensagens. '
+            . 'Dá para usar uma integração nas <strong>conversas</strong> e outra nos <strong>grupos</strong> (ex.: grupos pela API oficial e o chat pelo Baileys). '
+            . 'Os números de uma integração não passam para a outra: na API oficial eles são cadastrados na tela própria; no Baileys, na Evolution e no GOWA, conectados pelo QR Code (no GOWA, também por código de pareamento).</div>';
+        echo '<div style="font-weight:800;margin:4px 0 8px">Conversas <span style="font-weight:400;color:hsl(var(--muted-foreground));font-size:13px">(chat privado, avisos automáticos, captação direta)</span></div>';
         echo '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">';
         $provHelp = [
             'baileys' => 'Serviço próprio desta hospedagem (pasta ml-baileys-service). Conecta pelo QR Code. Grupos sem limite.',
             'evolution' => 'Evolution API v2 num servidor seu. Conecta pelo QR Code. Mesmo funcionamento do Baileys.',
             'cloud' => 'API oficial da Meta (Cloud API). Sem QR Code. Regras da Meta: janela de 24 h, modelos aprovados e grupos de até 8 pessoas por convite.',
+            'gowa' => 'Servidor GOWA v9 (Go/Whatsmeow) próprio. Conecta pelo QR Code ou por código de pareamento. Mesmo funcionamento do Baileys (grupos sem limite).',
         ];
         foreach (WA_PROVIDERS as $pk => $plabel) {
             $on = $pk === $waProv;
             echo '<label style="display:flex !important;gap:10px;align-items:flex-start;padding:12px;border:2px solid ' . ($on ? 'hsl(var(--primary))' : 'hsl(var(--border))') . ';border-radius:12px;cursor:pointer;font-weight:700 !important">';
-            echo '<input type="radio" name="settings[whatsapp.provider]" value="' . h($pk) . '"' . ($on ? ' checked' : '') . ' style="margin-top:3px">';
+            echo '<input type="radio" name="settings[whatsapp.provider]" value="' . h($pk) . '"' . ($on ? ' checked' : '') . ' style="margin-top:3px;flex:0 0 18px;width:18px;height:18px">';
             echo '<span>' . h($plabel) . '<span class="helpText" style="display:block;font-weight:400">' . h($provHelp[$pk]) . '</span></span></label>';
         }
         echo '</div>';
-        if ($waProv === 'evolution') {
+
+        // ---- Grupos: integração própria (vazio = a mesma das conversas) ----
+        echo '<div style="font-weight:800;margin:16px 0 8px">Grupos <span style="font-weight:400;color:hsl(var(--muted-foreground));font-size:13px">(captação em grupo, grupos do chat, convites)</span></div>';
+        echo '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">';
+        $gOpts = ['' => 'A mesma das conversas'] + WA_PROVIDERS;
+        foreach ($gOpts as $pk => $plabel) {
+            $on = $pk === $waProvGroupsSet;
+            echo '<label style="display:flex !important;gap:10px;align-items:flex-start;padding:12px;border:2px solid ' . ($on ? 'hsl(var(--primary))' : 'hsl(var(--border))') . ';border-radius:12px;cursor:pointer;font-weight:700 !important">';
+            echo '<input type="radio" name="settings[whatsapp.provider_groups]" value="' . h($pk) . '"' . ($on ? ' checked' : '') . ' style="margin-top:3px;flex:0 0 18px;width:18px;height:18px">';
+            echo '<span>' . h($plabel) . '<span class="helpText" style="display:block;font-weight:400">'
+                . h($pk === '' ? 'Grupos pela mesma integração escolhida acima.' : ($pk === 'cloud'
+                    ? 'Grupos de até 8 pessoas por convite; o sistema junta vários grupos da Meta num só (Configurações → API oficial → Grupos e convites).'
+                    : 'Grupos sem limite de participantes, com números conectados por QR Code.'))
+                . '</span></span></label>';
+        }
+        echo '</div>';
+        if ($waProvGroupsSet !== '') {
+            $gInsts = wa_instances_of_provider($waProvGroups);
+            $gCur = trim((string)($settings['whatsapp.groups_instance'] ?? ''));
+            echo '<label style="margin-top:12px">Número que cuida dos grupos<select name="settings[whatsapp.groups_instance]">';
+            echo '<option value="">Automático (o padrão, se for dessa integração; senão o primeiro)</option>';
+            foreach ($gInsts as $gi) {
+                echo '<option value="' . h($gi) . '"' . ($gi === $gCur ? ' selected' : '') . '>' . h($gi) . '</option>';
+            }
+            echo '</select><span class="helpText">' . ($gInsts
+                    ? 'Cria os grupos, envia a captação e os convites. Os outros números continuam nas conversas.'
+                    : '⚠️ Nenhum número de ' . h(wa_provider_label($waProvGroups)) . ' cadastrado ainda: ' . ($waProvGroups === 'cloud'
+                        ? 'cadastre em Configurações → API oficial.' : ($waProvGroups === 'gowa' ? 'conecte em Configurações → GOWA.'
+                        : 'conecte um número pela aba Instâncias.'))) . '</span></label>';
+            if ($waProvGroups !== 'cloud' && $waProv !== 'cloud') {
+                echo '<div style="margin-top:10px;padding:10px;border-radius:8px;font-size:13px;line-height:1.5;background:#eff6ff;color:#1e3a8a;border:1px solid #bfdbfe">'
+                    . 'Para conectar um número de ' . h(wa_provider_label($waProvGroups)) . ' para os grupos: aba <strong>Instâncias</strong> → "Conectar WhatsApp de um usuário" → escolha a integração'
+                    . ($waProvGroups === 'gowa' ? ' (ou use Configurações → GOWA)' : '') . '.</div>';
+            }
+        }
+        if (in_array('evolution', $waInUse, true)) {
             $evoUrl = (string)($settings['evolution.base_url'] ?? '');
             $evoHasKey = trim((string)($settings['evolution.api_key'] ?? '')) !== '';
             echo '<div style="display:grid;gap:12px;margin-top:14px">';
@@ -1222,13 +1264,21 @@ foreach ($sections as $sectionTitle => $sectionData) {
                 . ($evoH['ok'] ? '✅ Evolution API respondeu' . (!empty($evoH['data']['version']) ? ' (versão ' . h((string)$evoH['data']['version']) . ')' : '') : '⚠️ Evolution API sem resposta: ' . h((string)$evoH['error'])) . '</div>';
             echo '</div>';
         }
-        if ($waProv === 'cloud') {
+        if (in_array('cloud', $waInUse, true)) {
             $cloudH = wa_cloud_configured() ? wa_cloud_health(6) : ['ok' => false, 'error' => 'credenciais não preenchidas'];
             echo '<div style="margin-top:14px;padding:12px;border-radius:10px;font-size:14px;line-height:1.6;' . ($cloudH['ok'] ? 'background:#f0fdf4;color:#166534;border:1px solid #bbf7d0' : 'background:#fffbeb;color:#854d0e;border:1px solid #fde68a') . '">'
                 . ($cloudH['ok'] ? '✅ API oficial conectada à conta ' . h((string)($cloudH['data']['name'] ?? '')) . ' · ' . count(wa_cloud_instances()) . ' número(s) no sistema.' : '⚠️ API oficial: ' . h((string)$cloudH['error']) . '.')
                 . ' <a class="btn btnPrimary" style="margin-left:6px" href="/admin_whatsapp_cloud.php">Abrir a configuração da API oficial</a></div>';
-        } else {
+        }
+        if (in_array('gowa', $waInUse, true)) {
+            $gowaH = wa_gowa_configured() ? wa_gowa_health(6) : ['ok' => false, 'error' => 'servidor, usuário e senha não preenchidos'];
+            echo '<div style="margin-top:14px;padding:12px;border-radius:10px;font-size:14px;line-height:1.6;' . ($gowaH['ok'] ? 'background:#f0fdf4;color:#166534;border:1px solid #bbf7d0' : 'background:#fffbeb;color:#854d0e;border:1px solid #fde68a') . '">'
+                . ($gowaH['ok'] ? '✅ GOWA respondeu em ' . h(wa_gowa_base_url()) . ' · ' . (int)($gowaH['data']['devices'] ?? 0) . ' aparelho(s) nele.' : '⚠️ GOWA: ' . h((string)$gowaH['error']) . '.')
+                . ' <a class="btn btnPrimary" style="margin-left:6px" href="/admin_whatsapp_gowa.php">Abrir a configuração do GOWA</a></div>';
             echo '<div style="margin-top:10px;font-size:13px"><a href="/admin_whatsapp_cloud.php">Configurar a API oficial do WhatsApp (Meta) →</a></div>';
+        } else {
+            echo '<div style="margin-top:10px;font-size:13px;display:flex;gap:16px;flex-wrap:wrap"><a href="/admin_whatsapp_cloud.php">Configurar a API oficial do WhatsApp (Meta) →</a>'
+                . '<a href="/admin_whatsapp_gowa.php">Configurar o GOWA v9 →</a></div>';
         }
         echo '<div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn btnPrimary" type="submit">Salvar integração</button></div>';
         echo '</div>';
@@ -1466,7 +1516,9 @@ WAJS;
         echo '<div class="formSectionTitle">' . ($waProv === 'baileys' ? 'Credenciais do serviço WhatsApp (Baileys)' : 'Configurações gerais do WhatsApp') . '</div>';
         if ($waProv !== 'baileys') {
             echo '<div style="padding:12px;background:hsla(var(--primary)/.05);border:1px solid hsl(var(--border));border-radius:8px;margin-bottom:16px;font-size:13px;line-height:1.6;color:hsl(var(--muted-foreground))">'
-                . ($waProv === 'cloud' ? 'Token, conta e números da API oficial ficam em <a href="/admin_whatsapp_cloud.php">Configurações → API oficial</a>.' : 'Endereço e chave da Evolution API ficam no quadro "Integração do WhatsApp", acima.')
+                . ($waProv === 'cloud' ? 'Token, conta e números da API oficial ficam em <a href="/admin_whatsapp_cloud.php">Configurações → API oficial</a>.'
+                    : ($waProv === 'gowa' ? 'Endereço, usuário, senha e webhook do GOWA ficam em <a href="/admin_whatsapp_gowa.php">Configurações → GOWA</a>.'
+                    : 'Endereço e chave da Evolution API ficam no quadro "Integração do WhatsApp", acima.'))
                 . ' Abaixo, só o que vale para qualquer integração.</div>';
         }
         if ($waProv === 'baileys'):
@@ -1634,7 +1686,8 @@ WAJS;
         $availableUsers = $usersStmt->fetchAll();
         
         // --- Formulário: Criar nova instância para usuário ---
-        if ($waProv === 'cloud') {
+        $waQrProviders = wa_qr_providers_in_use();
+        if (wa_connect_provider() === 'cloud') {
             echo '<div style="border:1px solid hsl(var(--border));border-radius:8px;padding:16px;margin-bottom:20px;font-size:13px;line-height:1.6">'
                 . '<strong>API oficial:</strong> os números são cadastrados em <a href="/admin_whatsapp_cloud.php">Configurações → API oficial</a> (sem QR Code). '
                 . 'Aqui você vincula cada número aos usuários e define o apelido.</div>';
@@ -1652,6 +1705,18 @@ WAJS;
         }
         echo '</select>';
         echo '</div>';
+        if (count($waQrProviders) > 1) {
+            // Conversas e grupos em integrações com QR Code diferentes: escolhe onde o número nasce
+            echo '<div>';
+            echo '<label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px">Integração deste número</label>';
+            echo '<select id="waInstProvider" style="width:100%;padding:8px;font-size:13px;border:1px solid hsl(var(--border));border-radius:6px">';
+            foreach ($waQrProviders as $qp) {
+                $role = $qp === $waProv ? 'conversas' : 'grupos';
+                echo '<option value="' . h($qp) . '">' . h(wa_provider_label($qp)) . ' (' . $role . ')</option>';
+            }
+            echo '</select>';
+            echo '</div>';
+        }
         echo '<div>';
         echo '<button type="button" class="btn btnPrimary" onclick="waInstCreate()" style="width:100%">Criar e Conectar</button>';
         echo '</div>';
@@ -1684,7 +1749,8 @@ WAJS;
         echo '  qrArea.style.display = "block";';
         echo '  qrContainer.innerHTML = \'<div style="color:#666;padding:20px">Criando instância...</div>\';';
         echo '  qrMsg.textContent = "";';
-        echo '  fetch("/whatsapp_proxy.php?action=provision&instance=" + encodeURIComponent(instanceName))';
+        echo '  var provSel = document.getElementById("waInstProvider");';
+        echo '  fetch("/whatsapp_proxy.php?action=provision&instance=" + encodeURIComponent(instanceName) + (provSel ? "&provider=" + encodeURIComponent(provSel.value) : ""))';
         echo '  .then(function(r){ return r.json(); })';
         echo '  .then(function(data){';
         echo '    if(!data.success){ qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">Erro: \' + (data.error || "Falha ao criar") + \'</div>\'; return; }';

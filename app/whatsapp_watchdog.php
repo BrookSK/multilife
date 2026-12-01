@@ -67,8 +67,8 @@ function wa_watchdog_config(): array
     $autoHeal = '1';
     try {
         // O monitor é o próprio serviço WhatsApp (Baileys): mesma URL e chave
-        $url = wa_api_base_url();
-        $token = wa_api_key();
+        $url = function_exists('wa_api_base_url_for') ? wa_api_base_url_for('baileys') : wa_api_base_url();
+        $token = function_exists('wa_api_key_for') ? wa_api_key_for('baileys') : wa_api_key();
         $autoHeal = trim((string)wa_setting('watchdog_auto_heal', '1'));
     } catch (Throwable $e) {
         error_log('[WATCHDOG] config: ' . $e->getMessage());
@@ -875,6 +875,10 @@ function whatsapp_number_display(?string $raw): string
  */
 function wa_watchdog_is_cloud_row(string $instanceName): bool
 {
+    // Número de outra integração (API oficial, GOWA, Evolution): o monitor do Baileys não cuida dele
+    if (function_exists('wa_instance_provider') && wa_instance_provider($instanceName) !== 'baileys') {
+        return true;
+    }
     return function_exists('wa_cloud_instance') && wa_cloud_instance($instanceName) !== null;
 }
 

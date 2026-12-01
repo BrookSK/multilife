@@ -81,11 +81,17 @@ try {
             exit;
 
         case 'provision':
-            // 1. Criar instância
-            if (wa_is_cloud()) {
+            // 1. Criar instância (na integração das telas de número: conversas, ou grupos se as conversas são a API oficial)
+            if (wa_connect_provider() === 'cloud') {
                 echo json_encode(['success' => false, 'error' => 'Na API oficial o número é cadastrado em Configurações → WhatsApp → API oficial (sem QR Code).'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
+            // Duas integrações com QR Code em uso (ex.: conversas no Baileys, grupos no GOWA): a tela escolhe
+            $newProvider = (string)($_GET['provider'] ?? '');
+            if (!in_array($newProvider, wa_qr_providers_in_use(), true)) {
+                $newProvider = wa_connect_provider();
+            }
+            wa_route_new_instance($instanceName, $newProvider);
             $createPayload = [
                 'instanceName' => $instanceName,
                 'qrcode' => true,
@@ -136,6 +142,9 @@ try {
             } catch (Throwable $e) {
                 error_log("[WHATSAPP_PROXY] Erro ao registrar instância: " . $e->getMessage());
             }
+            // Número criado em integração diferente da das conversas (ex.: grupos): fica marcado nela
+            wa_instance_provider_remember($instanceName, $newProvider);
+            wa_route_new_instance('', '');
 
             $decoded = json_decode($response, true);
             echo json_encode([

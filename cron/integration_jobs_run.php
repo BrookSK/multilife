@@ -74,6 +74,10 @@ $claimJob = $db->prepare(
 );
 
 if (count($jobs) === 0) {
+    // API oficial: convites automáticos para os grupos (se ligado; no máximo 1 vez a cada 30 min)
+    if ($onlyJobId <= 0 && function_exists('wa_cloud_auto_invites_tick')) {
+        try { wa_cloud_auto_invites_tick(); } catch (Throwable $e) { error_log('[CRON] convites automáticos: ' . $e->getMessage()); }
+    }
     echo "OK: no jobs\n";
     exit;
 }
@@ -1131,6 +1135,12 @@ foreach ($jobs as $j) {
         integration_log($provider, 'job ' . $action, 'error', null, $payload, null, $err, $attempts);
         continue;
     }
+}
+
+// API oficial: convites automáticos para os grupos (se ligado; no máximo 1 vez a cada 30 min).
+// Roda depois da fila para não atrasar os jobs.
+if ($onlyJobId <= 0 && function_exists('wa_cloud_auto_invites_tick')) {
+    try { wa_cloud_auto_invites_tick(); } catch (Throwable $e) { error_log('[CRON] convites automáticos: ' . $e->getMessage()); }
 }
 
 echo 'OK: success=' . $success . ' failed=' . $failed . ' dead=' . $dead . "\n";

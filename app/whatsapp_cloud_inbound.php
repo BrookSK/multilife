@@ -225,6 +225,11 @@ function wa_cloud_translate_messages(string $instance, array $value): array
         $fromUser = (string)($m['from_user_id'] ?? '');
         $senderJid = wa_cloud_contact_jid($fromWa, $fromUser);
         $groupId = (string)($m['group_id'] ?? '');
+        if ($groupId !== '' && function_exists('wa_cgl_inbound_map')) {
+            // Grupo lógico: mensagem de qualquer parte vai para o chat do grupo principal;
+            // reação/resposta apontam para o id da mensagem no sistema
+            [$m, $groupId] = wa_cgl_inbound_map($m, $groupId);
+        }
         $chatJid = $groupId !== '' ? wa_cloud_group_jid($groupId) : $senderJid;
         if ($chatJid === '') {
             continue;
@@ -381,6 +386,17 @@ function wa_cloud_handle_status(string $instance, array $s): void
         'error_data' => ['details' => (string)($err['error_data']['details'] ?? '')]]]]);
     $recipient = (string)($s['recipient_id'] ?? ($s['recipient_user_id'] ?? ''));
     $jid = ($s['recipient_type'] ?? '') === 'group' ? wa_cloud_group_jid($recipient) : wa_cloud_contact_jid($recipient);
+    // Cópia da mensagem numa parte do grupo lógico: o erro aparece na mensagem do sistema
+    $partPrefix = '';
+    if (($s['recipient_type'] ?? '') === 'group' && function_exists('wa_cgl_logical_id')) {
+        $logical = wa_cgl_logical_id($id);
+        $pi = wa_cgl_part_info($recipient);
+        if ($pi['total'] > 1) {
+            $partPrefix = '[parte ' . $pi['part'] . ' de ' . $pi['total'] . '] ';
+            $jid = wa_cloud_group_jid($pi['primary']);
+        }
+        $id = $logical;
+    }
 
     // Fora da janela (registro de janela desatualizado): reenvia pelo modelo de aviso, 1 vez
     $retried = false;
@@ -400,11 +416,11 @@ function wa_cloud_handle_status(string $instance, array $s): void
     try {
         wa_cloud_ensure_schema();
         db()->prepare('UPDATE chat_messages SET send_error = ? WHERE external_message_id = ?')
-            ->execute([mb_substr(($retried ? '[reenviada pelo modelo de aviso] ' : '') . $text, 0, 255), $id]);
+            ->execute([mb_substr(($retried ? '[reenviada pelo modelo de aviso] ' : '') . $partPrefix . $text, 0, 255), $id]);
     } catch (Throwable $e) {}
     wa_event_log($retried ? 'warn' : 'error', 'enviada', $retried ? 'reenviada_por_modelo' : 'envio_falhou', [
         'instance' => $instance !== '' ? $instance : null, 'jid' => $jid, 'message_id' => $id, 'status' => 'failed',
-        'summary' => ($retried ? 'A Meta recusou a mensagem livre (fora das 24 h) e o sistema reenviou pelo modelo de aviso' : 'A Meta NÃO entregou a mensagem: ' . $text),
+        'summary' => ($retried ? 'A Meta recusou a mensagem livre (fora das 24 h) e o sistema reenviou pelo modelo de aviso' : 'A Meta NÃO entregou a mensagem: ' . $partPrefix . $text),
         'details' => ['erro' => $err, 'conversa' => $s['conversation'] ?? null, 'preco' => $s['pricing'] ?? null],
     ]);
 }
@@ -436,6 +452,13 @@ function wa_cloud_handle_group(string $instance, string $field, array $g): void
                 if (function_exists('wa_cloud_group_link_remember')) {
                     wa_cloud_group_link_remember($gid, (string)($g['invite_link'] ?? ''));
                 }
+                // Parte nova de um grupo lógico: liga ao grupo principal já na confirmação
+                $st = db()->prepare('SELECT primary_group_id, part_position, subject FROM wa_cloud_group_requests WHERE request_id = ? AND primary_group_id IS NOT NULL LIMIT 1');
+                $st->execute([$req]);
+                $pr = $req !== '' ? $st->fetch(PDO::FETCH_ASSOC) : false;
+                if ($pr && $gid !== '' && function_exists('wa_cgl_register_part')) {
+                    wa_cgl_register_part((string)$pr['primary_group_id'], $gid, (int)$pr['part_position'], (string)($pr['subject'] ?? ''), (string)($g['invite_link'] ?? ''));
+                }
             }
         } catch (Throwable $e) {}
         wa_event_log($errText !== '' ? 'error' : 'info', 'grupo', $errText !== '' ? 'grupo_nao_criado' : 'grupo_criado_confirmado', [
@@ -445,7 +468,19 @@ function wa_cloud_handle_group(string $instance, string $field, array $g): void
         ]);
         return;
     }
+    // Grupo lógico: eventos de qualquer parte aparecem no grupo principal
+    $pi = function_exists('wa_cgl_part_info') && $gid !== '' ? wa_cgl_part_info($gid) : ['primary' => $gid, 'part' => 1, 'total' => 1, 'is_extra' => false];
+    $sysJid = wa_cloud_group_jid($pi['primary']);
+    $partLabel = $pi['total'] > 1 ? ' (parte ' . $pi['part'] . ' de ' . $pi['total'] . ')' : '';
     if ($type === 'group_delete') {
+        if ($pi['is_extra']) {
+            if ($errText === '') {
+                wa_cgl_forget_part($gid);
+            }
+            wa_event_log($errText !== '' ? 'error' : 'info', 'grupo', 'grupo_excluido', ['instance' => $instance, 'jid' => $sysJid,
+                'summary' => $errText !== '' ? 'Exclusão da parte ' . $pi['part'] . ' do grupo falhou: ' . $errText : 'Parte ' . $pi['part'] . ' do grupo excluída na API oficial']);
+            return;
+        }
         try {
             db()->prepare("UPDATE whatsapp_groups SET status = 'inactive' WHERE evolution_group_jid = ?")->execute([$jid]);
         } catch (Throwable $e) {}
@@ -461,37 +496,41 @@ function wa_cloud_handle_group(string $instance, string $field, array $g): void
             $pj = wa_cloud_contact_jid($p['wa_id'] ?? ($p['input'] ?? null), $p['user_id'] ?? null);
             $label = (string)($p['username'] ?? '') !== '' ? (string)$p['username'] : (string)preg_replace('/@.*$/', '', $pj);
             $names[] = $label;
+            // Vagas do grupo lógico: quem entrou/saiu desta parte
+            if ($pj !== '' && $gid !== '' && function_exists('wa_cgl_member_event')) {
+                wa_cgl_member_event($gid, $pj, (string)($p['username'] ?? ''), $type === 'group_participants_add');
+            }
         }
         $left = ($g['initiated_by'] ?? '') === 'participant';
         $verb = $type === 'group_participants_add' ? 'entrou no grupo' : ($left ? 'saiu do grupo' : 'foi removido(a) do grupo');
-        if ($names && $jid !== '') {
-            // Aviso no chat do grupo
+        if ($names && $sysJid !== '') {
+            // Aviso no chat do grupo (principal)
             try {
-                $text = '👤 ' . implode(', ', $names) . ' ' . $verb . ($type === 'group_participants_add' && ($g['reason'] ?? '') === 'invite_link' ? ' pelo link de convite' : '');
+                $text = '👤 ' . implode(', ', $names) . ' ' . $verb . $partLabel . ($type === 'group_participants_add' && ($g['reason'] ?? '') === 'invite_link' ? ' pelo link de convite' : '');
                 db()->prepare("INSERT INTO chat_messages (remote_jid, instance_name, message_text, message_type, from_me, message_timestamp, external_message_id)
                                VALUES (?, ?, ?, 'system', 0, ?, ?)")
-                    ->execute([$jid, $instance !== '' ? $instance : null, $text, (int)($g['timestamp'] ?? time()),
+                    ->execute([$sysJid, $instance !== '' ? $instance : null, $text, (int)($g['timestamp'] ?? time()),
                         'cloudgrp.' . substr(sha1($jid . '|' . $type . '|' . implode(',', $names) . '|' . (string)($g['timestamp'] ?? '')), 0, 30)]);
             } catch (Throwable $e) {}
         }
-        wa_event_log('info', 'grupo', $type === 'group_participants_add' ? 'participante_entrou' : 'participante_saiu', ['instance' => $instance, 'jid' => $jid,
-            'summary' => ($names ? implode(', ', $names) : 'Participante') . ' ' . $verb . ($errText !== '' ? ' (erro: ' . $errText . ')' : ''),
+        wa_event_log('info', 'grupo', $type === 'group_participants_add' ? 'participante_entrou' : 'participante_saiu', ['instance' => $instance, 'jid' => $sysJid,
+            'summary' => ($names ? implode(', ', $names) : 'Participante') . ' ' . $verb . $partLabel . ($errText !== '' ? ' (erro: ' . $errText . ')' : ''),
             'details' => $g]);
         return;
     }
     if ($type === 'group_join_request_created' || $type === 'group_join_request_revoked') {
-        wa_event_log('info', 'grupo', 'pedido_de_entrada', ['instance' => $instance, 'jid' => $jid,
+        wa_event_log('info', 'grupo', 'pedido_de_entrada', ['instance' => $instance, 'jid' => $sysJid,
             'summary' => ($type === 'group_join_request_created' ? 'Pedido para entrar no grupo' : 'Pedido para entrar cancelado') . ': ' . (string)($g['wa_id'] ?? ($g['username'] ?? '')),
             'details' => $g]);
         return;
     }
-    if ($type === 'group_settings_update' && !empty($g['group_subject']['text']) && !empty($g['group_subject']['update_successful'])) {
+    if ($type === 'group_settings_update' && !$pi['is_extra'] && !empty($g['group_subject']['text']) && !empty($g['group_subject']['update_successful'])) {
         try {
             db()->prepare('UPDATE whatsapp_groups SET name = ? WHERE evolution_group_jid = ?')->execute([(string)$g['group_subject']['text'], $jid]);
         } catch (Throwable $e) {}
     }
-    wa_event_log($errText !== '' ? 'warn' : 'info', 'grupo', 'grupo_atualizado', ['instance' => $instance, 'jid' => $jid,
-        'summary' => 'Grupo (' . $type . ')' . ($errText !== '' ? ': ' . $errText : ' atualizado') . (isset($g['status']) ? ' · situação ' . (string)$g['status'] : ''),
+    wa_event_log($errText !== '' ? 'warn' : 'info', 'grupo', 'grupo_atualizado', ['instance' => $instance, 'jid' => $sysJid,
+        'summary' => 'Grupo (' . $type . ')' . $partLabel . ($errText !== '' ? ': ' . $errText : ' atualizado') . (isset($g['status']) ? ' · situação ' . (string)$g['status'] : ''),
         'details' => $g]);
 }
 

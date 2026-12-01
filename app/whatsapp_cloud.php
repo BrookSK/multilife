@@ -14,6 +14,8 @@ declare(strict_types=1);
  *   cloud.graph_version  versão da Graph API (padrão v27.0)
  *   cloud.tpl.<uso>      modelo aprovado para cada uso ("nome|idioma")
  *   cloud.captacao_mode  direct (padrão: 1 mensagem para cada profissional) | group
+ *   cloud.group_max_participants / invite_hold_hours / invite_team / auto_invite /
+ *   cloud.auto_invite_daily_limit   grupos lógicos e convites (app/whatsapp_cloud_groups.php)
  *
  * Cada número da Meta é uma "instância" do sistema (tabela whatsapp_instances,
  * coluna cloud_phone_number_id), então vínculo com usuários, filtros do chat e
@@ -252,6 +254,45 @@ function wa_cloud_ensure_schema(): void
             KEY idx_wcgr_req (request_id),
             KEY idx_wcgr_gid (group_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        // Grupo lógico: partes (grupos da Meta de até 8 pessoas) de um mesmo grupo do sistema.
+        // A parte 0 é o grupo principal (o JID que o sistema usa em todo lugar).
+        "CREATE TABLE IF NOT EXISTS wa_cloud_group_shards (
+            group_id VARCHAR(150) NOT NULL,
+            primary_group_id VARCHAR(150) NOT NULL,
+            position INT UNSIGNED NOT NULL DEFAULT 0,
+            subject VARCHAR(190) NULL,
+            invite_link VARCHAR(255) NULL,
+            fetched_at INT UNSIGNED NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (group_id),
+            KEY idx_wcgs_primary (primary_group_id, position)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        // Quem está (ou foi convidado) em cada parte: controla as vagas e evita convite repetido
+        "CREATE TABLE IF NOT EXISTS wa_cloud_group_members (
+            group_id VARCHAR(150) NOT NULL,
+            contact_key VARCHAR(150) NOT NULL,
+            jid VARCHAR(150) NULL,
+            name VARCHAR(190) NULL,
+            status VARCHAR(10) NOT NULL DEFAULT 'invited',
+            invited_at INT UNSIGNED NULL,
+            invited_by VARCHAR(20) NULL,
+            joined_at INT UNSIGNED NULL,
+            left_at INT UNSIGNED NULL,
+            updated_at INT UNSIGNED NOT NULL DEFAULT 0,
+            PRIMARY KEY (group_id, contact_key),
+            KEY idx_wcgm_key (contact_key),
+            KEY idx_wcgm_inv (invited_by, invited_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        // Mensagem do grupo lógico -> cópia enviada/recebida em cada parte
+        "CREATE TABLE IF NOT EXISTS wa_cloud_shard_messages (
+            physical_id VARCHAR(190) NOT NULL,
+            logical_id VARCHAR(190) NOT NULL,
+            group_id VARCHAR(150) NOT NULL,
+            primary_group_id VARCHAR(150) NOT NULL,
+            created_at INT UNSIGNED NOT NULL DEFAULT 0,
+            PRIMARY KEY (physical_id),
+            KEY idx_wcsm_logical (logical_id, group_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
     ];
     foreach ($tables as $sql) {
         try {
@@ -267,6 +308,18 @@ function wa_cloud_ensure_schema(): void
         }
     } catch (Throwable $e) {
         error_log('[WA_CLOUD] whatsapp_groups.invite_link: ' . $e->getMessage());
+    }
+    // Criação de parte do grupo lógico: o webhook de criação sabe a qual grupo ela pertence
+    try {
+        $reqCols = [];
+        foreach (db()->query('SHOW COLUMNS FROM wa_cloud_group_requests')->fetchAll(PDO::FETCH_ASSOC) as $c) {
+            $reqCols[(string)$c['Field']] = true;
+        }
+        if (!isset($reqCols['primary_group_id'])) {
+            db()->exec('ALTER TABLE wa_cloud_group_requests ADD COLUMN primary_group_id VARCHAR(150) NULL, ADD COLUMN part_position INT UNSIGNED NULL');
+        }
+    } catch (Throwable $e) {
+        error_log('[WA_CLOUD] wa_cloud_group_requests.primary_group_id: ' . $e->getMessage());
     }
     // Motivo da falha de entrega informado pela Meta (aparece no chat)
     try {

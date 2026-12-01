@@ -45,8 +45,9 @@ function wa_media_for_api(string $media): string
     if ($media === '' || preg_match('#^https?://#i', $media)) {
         return $media;
     }
-    // API oficial: o arquivo não passa pela hospedagem (o próprio PHP envia à Meta)
-    if (function_exists('wa_is_cloud') && wa_is_cloud()) {
+    // API oficial / GOWA: o arquivo não passa por link (o próprio PHP envia à Meta ou ao GOWA)
+    // (com Baileys/Evolution em uso, converte: os gateways leem o link do próprio servidor do arquivo local)
+    if (function_exists('wa_provider_in_use') && !wa_provider_in_use('baileys') && !wa_provider_in_use('evolution')) {
         return $media;
     }
     $limitRaw = wa_setting('inline_media_max_kb', '600');
@@ -176,12 +177,25 @@ function wa_service_candidate_urls(): array
  */
 function wa_api_base_url(): string
 {
+    // Telas e chamadas genéricas: integração das telas de número (a das conversas;
+    // se ela for a API oficial, a dos grupos). Cada chamada ainda passa pelo
+    // roteador (wa_route_call), que manda para a integração do número/grupo.
+    return wa_api_base_url_for(wa_connect_provider());
+}
+
+/** Endereço de uma integração (cloud/gowa: endereço "falso" atendido no próprio PHP). */
+function wa_api_base_url_for(string $provider): string
+{
     // API oficial: as chamadas são atendidas aqui mesmo (app/whatsapp_cloud_gateway.php)
-    if (wa_provider() === 'cloud') {
+    if ($provider === 'cloud') {
         return WA_CLOUD_BASE;
     }
+    // GOWA v9: rotas traduzidas em app/whatsapp_gowa_gateway.php
+    if ($provider === 'gowa') {
+        return WA_GOWA_BASE;
+    }
     // Evolution API num servidor próprio (mesmas rotas do Baileys)
-    if (wa_provider() === 'evolution') {
+    if ($provider === 'evolution') {
         return rtrim(trim((string)admin_setting_get('evolution.base_url', '')), '/');
     }
     $set = rtrim(trim((string)admin_setting_get('baileys.base_url', '')), '/');
@@ -198,7 +212,7 @@ function wa_api_base_url(): string
 /** A URL veio de Configurações (e não da detecção automática)? */
 function wa_api_base_url_is_manual(): bool
 {
-    if (wa_provider() !== 'baileys') {
+    if (!wa_provider_in_use('baileys')) {
         return true;
     }
     return trim((string)admin_setting_get('baileys.base_url', '')) !== '';
@@ -217,10 +231,19 @@ function wa_setting_save(string $key, string $value): void
  */
 function wa_api_key(): string
 {
-    if (wa_provider() === 'cloud') {
+    return wa_api_key_for(wa_connect_provider());
+}
+
+/** Chave de uma integração. */
+function wa_api_key_for(string $provider): string
+{
+    if ($provider === 'cloud') {
         return 'cloud-api'; // o token da Meta fica em cloud.access_token
     }
-    if (wa_provider() === 'evolution') {
+    if ($provider === 'gowa') {
+        return 'gowa'; // usuário/senha do GOWA ficam em gowa.* (ou nas variáveis de ambiente)
+    }
+    if ($provider === 'evolution') {
         return trim((string)admin_setting_get('evolution.api_key', ''));
     }
     static $cache = null;
@@ -264,8 +287,8 @@ function wa_service_runtime_payload(): array
             'pass' => (string)($db['pass'] ?? ''),
             'socket_hint' => $socket,
         ],
-        'api_key' => wa_api_key(),
-        'public_url' => wa_api_base_url(),
+        'api_key' => wa_api_key_for('baileys'),
+        'public_url' => wa_api_base_url_for('baileys'),
         'default_webhook_url' => ($wh = rtrim(trim((string)admin_setting_get('baileys.webhook_url', '')), '/')) !== ''
             ? $wh : ($system !== '' ? $system . '/chat_webhook.php' : ''),
         'message_retention_days' => wa_message_retention_days(),
@@ -353,21 +376,28 @@ function wa_service_runtime_read(): array
  *
  * @return array{ok:bool, url:string, http:int, data:?array, error:string}
  */
-function wa_service_health(?string $url = null, int $timeoutSeconds = 6): array
+function wa_service_health(?string $url = null, int $timeoutSeconds = 6, ?string $provider = null): array
 {
-    if (wa_provider() === 'cloud') {
+    $provider = $provider ?? wa_connect_provider();
+    if ($provider === 'cloud') {
         $h = wa_cloud_health($timeoutSeconds);
         $h['data'] = ['ready' => $h['ok'], 'phase' => $h['ok'] ? 'pronto' : $h['error'], 'clientName' => 'cloud-api', 'instances' => count(wa_cloud_instances())];
         return $h;
     }
-    if (wa_provider() === 'evolution') {
+    if ($provider === 'gowa') {
+        $h = wa_gowa_health($timeoutSeconds);
+        $h['data'] = ($h['data'] ?? []) + ['ready' => $h['ok'], 'phase' => $h['ok'] ? 'pronto' : $h['error'], 'clientName' => 'gowa',
+            'instances' => (int)($h['data']['devices'] ?? 0)];
+        return $h;
+    }
+    if ($provider === 'evolution') {
         // Evolution v2: "GET /" responde {status:200, message:"Welcome to the Evolution API", version}
-        $url = rtrim($url ?? wa_api_base_url(), '/');
+        $url = rtrim($url ?? wa_api_base_url_for('evolution'), '/');
         if ($url === '') {
             return ['ok' => false, 'url' => '', 'http' => 0, 'data' => null, 'error' => 'endereço da Evolution API não configurado'];
         }
         try {
-            $res = http_json_request('GET', $url . '/', ['apikey' => wa_api_key()], null, $timeoutSeconds);
+            $res = http_json_request('GET', $url . '/', ['apikey' => wa_api_key_for('evolution')], null, $timeoutSeconds);
             $j = is_array($res['json'] ?? null) ? $res['json'] : null;
             $ok = (int)$res['status'] === 200;
             return ['ok' => $ok, 'url' => $url, 'http' => (int)$res['status'], 'data' => ($j ?? []) + ['ready' => $ok, 'phase' => $ok ? 'pronto' : 'sem resposta'],
@@ -376,7 +406,7 @@ function wa_service_health(?string $url = null, int $timeoutSeconds = 6): array
             return ['ok' => false, 'url' => $url, 'http' => 0, 'data' => null, 'error' => $e->getMessage()];
         }
     }
-    $url = rtrim($url ?? wa_api_base_url(), '/');
+    $url = rtrim($url ?? wa_api_base_url_for('baileys'), '/');
     if ($url === '') {
         return ['ok' => false, 'url' => '', 'http' => 0, 'data' => null, 'error' => 'endereço do serviço desconhecido'];
     }
@@ -408,28 +438,15 @@ function wa_service_keepalive(bool $force = false): ?array
         return null;
     }
     $ran = true;
-    if (wa_provider() === 'cloud') {
-        return null; // nada para manter ligado: a Meta é quem hospeda
+    // Integrações em uso (conversas e grupos podem ser diferentes); a API oficial
+    // não tem nada para manter ligado (a Meta é quem hospeda)
+    $providers = array_values(array_filter(wa_providers_in_use(), static fn($p) => $p !== 'cloud'));
+    if (!$providers) {
+        return null;
     }
-    if (wa_provider() === 'evolution') {
-        // Só confere os webhooks dos números (a Evolution roda em servidor próprio)
-        try {
-            $last = (int)admin_setting_get('baileys.keepalive_at', '0');
-            if (!$force && time() - $last < 50) {
-                return null;
-            }
-            wa_setting_save('baileys.keepalive_at', (string)time());
-        } catch (Throwable $e) {
-            return null;
-        }
-        $h = wa_service_health(null, 6);
-        wa_service_keepalive_log($h);
-        if ($h['ok']) {
-            wa_webhook_self_heal();
-        }
-        return $h;
+    if (in_array('baileys', $providers, true)) {
+        wa_system_local_ip_remember();
     }
-    wa_system_local_ip_remember();
     try {
         $last = (int)admin_setting_get('baileys.keepalive_at', '0');
         if (!$force && time() - $last < 50) {
@@ -439,14 +456,53 @@ function wa_service_keepalive(bool $force = false): ?array
     } catch (Throwable $e) {
         return null;
     }
+    $first = null;
+    foreach ($providers as $p) {
+        $h = wa_service_keepalive_provider($p);
+        if ($h !== null && ($first === null || $p === wa_connect_provider())) {
+            $first = $h;
+        }
+    }
+    return $first;
+}
+
+/** Uma rodada do keepalive para uma integração (já passou pelo intervalo de 50 s). */
+function wa_service_keepalive_provider(string $provider): ?array
+{
+    if ($provider === 'gowa') {
+        // GOWA roda em servidor próprio: confere se responde, a situação de cada
+        // número (1 vez por minuto) e se o webhook de cada um aponta para o sistema
+        if (!wa_gowa_configured()) {
+            return null;
+        }
+        $h = wa_service_health(null, 6, 'gowa');
+        wa_service_keepalive_log($h);
+        if ($h['ok']) {
+            wa_gowa_poll_states();
+            wa_gowa_webhook_self_heal();
+        }
+        return $h;
+    }
+    if ($provider === 'evolution') {
+        // Só confere os webhooks dos números (a Evolution roda em servidor próprio)
+        $h = wa_service_health(null, 6, 'evolution');
+        wa_service_keepalive_log($h);
+        if ($h['ok']) {
+            wa_webhook_self_heal(false, 'evolution');
+        }
+        return $h;
+    }
+    if ($provider !== 'baileys') {
+        return null;
+    }
     wa_service_runtime_sync();
-    $h = wa_service_health(null, 6);
+    $h = wa_service_health(null, 6, 'baileys');
     if (!$h['ok'] && !wa_api_base_url_is_manual()) {
         foreach (wa_service_candidate_urls() as $cand) {
             if ($cand === $h['url']) {
                 continue;
             }
-            $try = wa_service_health($cand, 5);
+            $try = wa_service_health($cand, 5, 'baileys');
             if ($try['ok']) {
                 $h = $try;
                 break;
@@ -455,7 +511,7 @@ function wa_service_keepalive(bool $force = false): ?array
     }
     wa_service_keepalive_log($h);
     if ($h['ok']) {
-        wa_webhook_self_heal();
+        wa_webhook_self_heal(false, 'baileys');
     }
     if ($h['ok'] && !wa_api_base_url_is_manual() && $h['url'] !== rtrim((string)admin_setting_get('baileys.detected_url', ''), '/')) {
         try {
@@ -495,30 +551,36 @@ function wa_system_local_ip_remember(): void
  * "Endereço que recebe as mensagens" podia não chegar ao número (ex.: a regravação
  * falhou na hora de salvar) e as mensagens continuavam indo para o endereço antigo.
  */
-function wa_webhook_self_heal(bool $force = false): array
+function wa_webhook_self_heal(bool $force = false, ?string $provider = null): array
 {
     $out = ['checked' => 0, 'fixed' => 0, 'failed' => 0];
-    if (!function_exists('whatsapp_webhook_public_url') || !function_exists('whatsapp_list_all_instances') || wa_provider() === 'cloud') {
+    $provider = $provider ?? wa_connect_provider();
+    if (!function_exists('whatsapp_webhook_public_url') || !function_exists('whatsapp_list_all_instances') || $provider === 'cloud') {
         return $out; // API oficial: o webhook é configurado no app da Meta
     }
+    if ($provider === 'gowa') {
+        return wa_gowa_configured() ? wa_gowa_webhook_self_heal($force) : $out; // webhook por aparelho, com segredo
+    }
     try {
-        $last = (int)admin_setting_get('baileys.webhook_check_at', '0');
+        $checkKey = ($provider === 'evolution' ? 'evolution' : 'baileys') . '.webhook_check_at';
+        $last = (int)admin_setting_get($checkKey, '0');
         if (!$force && time() - $last < 300) {
             return $out;
         }
-        wa_setting_save('baileys.webhook_check_at', (string)time());
+        wa_setting_save($checkKey, (string)time());
         $want = whatsapp_webhook_public_url();
         if ($want === '' || !preg_match('#^https?://#i', $want)) {
             return $out;
         }
         // Uma consulta só: os números que existem no serviço, já com o webhook de cada um
         // (os que ainda não foram conectados no serviço ficam de fora, sem gerar erro)
-        $list = (new WhatsAppApi(null, null, wa_default_instance() !== '' ? wa_default_instance() : 'x'))->request('GET', '/instance/fetchInstances', [], null, 10);
+        $list = WhatsAppApi::forProvider($provider, wa_default_instance() !== '' ? wa_default_instance() : 'x')->request('GET', '/instance/fetchInstances', [], null, 10);
         $items = is_array($list['json'] ?? null) ? $list['json'] : [];
         $system = [];
         foreach (whatsapp_list_all_instances() as $wi) {
-            if ((string)($wi['instance_name'] ?? '') !== '') {
-                $system[(string)$wi['instance_name']] = true;
+            $wn = (string)($wi['instance_name'] ?? '');
+            if ($wn !== '' && wa_instance_provider($wn) === $provider) {
+                $system[$wn] = true;
             }
         }
         foreach ($items as $it) {
@@ -624,6 +686,9 @@ function wa_api_configured(): bool
     if (wa_provider() === 'cloud') {
         return wa_cloud_configured();
     }
+    if (wa_provider() === 'gowa') {
+        return wa_gowa_configured();
+    }
     return wa_api_base_url() !== '' && wa_api_key() !== '';
 }
 
@@ -654,6 +719,17 @@ function wa_raw_request(string $method, string $url, $body = null, int $timeoutS
             $decoded = json_decode($body, true);
             $body = is_array($decoded) ? $decoded : $body;
         }
+        // URL de uma integração conhecida: passa pelo roteador (grupo → integração dos
+        // grupos; o resto → integração do número)
+        foreach (wa_route_known_bases() as $base) {
+            if ($url === $base || str_starts_with($url, $base . '/') || str_starts_with($url, $base . '?')) {
+                $path = substr($url, strlen($base));
+                $path = $path === '' ? '/' : $path;
+                $r = wa_route_call($method, $path, [], $body === '' ? null : $body);
+                $res = wa_route_dispatch($r['provider'], $method, $r['path'], [], $body === '' ? null : $body, $timeoutSeconds);
+                return ['status' => (int)$res['status'], 'body' => (string)$res['body_raw'], 'json' => $res['json'], 'error' => ''];
+            }
+        }
         $res = http_json_request($method, $url, ['apikey' => wa_api_key()], $body === '' ? null : $body, $timeoutSeconds);
         return ['status' => (int)$res['status'], 'body' => (string)$res['body_raw'], 'json' => $res['json'], 'error' => ''];
     } catch (Throwable $e) {
@@ -667,7 +743,8 @@ function wa_raw_request(string $method, string $url, $body = null, int $timeoutS
  */
 function wa_cloud_page_guard(string $what = 'Esta ferramenta'): void
 {
-    if (!function_exists('wa_is_cloud') || !wa_is_cloud()) {
+    // Só barra quando nenhuma integração com QR Code está em uso (conversas e grupos na API oficial)
+    if (!function_exists('wa_connect_provider') || wa_connect_provider() !== 'cloud') {
         return;
     }
     $msg = $what . ' é do Baileys/Evolution (QR Code e serviço próprio) e não se aplica à API oficial do WhatsApp, que está em uso. Use Configurações → WhatsApp → API oficial.';
@@ -689,11 +766,45 @@ function wa_cloud_page_guard(string $what = 'Esta ferramenta'): void
     exit;
 }
 
+/**
+ * Telas que dependem do serviço ml-baileys-service desta hospedagem (monitor,
+ * sincronizar, reconexão pelo monitor): com outra integração em uso, mostra o
+ * aviso e para. A API oficial já é barrada por wa_cloud_page_guard().
+ */
+function wa_service_page_guard(string $what = 'Esta ferramenta'): void
+{
+    if (!function_exists('wa_provider') || wa_provider_in_use('baileys') || wa_connect_provider() === 'cloud') {
+        return;
+    }
+    $msg = $what . ' usa o serviço Baileys desta hospedagem e não se aplica à integração em uso (' . wa_provider_label(wa_connect_provider()) . ').'
+        . (wa_connect_provider() === 'gowa' ? ' A situação de cada número no GOWA aparece em Configurações → WhatsApp → GOWA e em Eventos do WhatsApp.' : '');
+    $wantsJson = stripos((string)($_SERVER['HTTP_ACCEPT'] ?? ''), 'json') !== false
+        || strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest'
+        || str_contains((string)($_SERVER['SCRIPT_NAME'] ?? ''), '_post');
+    if ($wantsJson) {
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['ok' => false, 'success' => false, 'msg' => $msg, 'error' => $msg], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    if (function_exists('view_header')) {
+        view_header('WhatsApp');
+        echo '<div class="card" style="max-width:720px;margin:20px auto;line-height:1.6"><div style="font-size:40px">ℹ️</div><p>' . h($msg) . '</p>'
+            . (wa_connect_provider() === 'gowa' ? '<a class="btn btnPrimary" href="/admin_whatsapp_gowa.php">Abrir o GOWA</a> ' : '')
+            . '<a class="btn" href="/admin_whatsapp_eventos.php">Eventos do WhatsApp</a> <a class="btn" href="javascript:history.back()">Voltar</a></div>';
+        view_footer();
+        exit;
+    }
+    echo $msg;
+    exit;
+}
+
 final class WhatsAppApi
 {
     private $baseUrl;
     private $apiKey;
     private $instance;
+    /** Integração fixa (sem roteador): só para manutenção de uma integração específica. */
+    private $forcedProvider = '';
 
     public function __construct(?string $baseUrl = null, ?string $apiKey = null, ?string $instance = null)
     {
@@ -705,15 +816,45 @@ final class WhatsAppApi
             $what = [
                 'cloud' => 'API oficial do WhatsApp não configurada: confira Configurações → WhatsApp → API oficial (token, conta e número padrão).',
                 'evolution' => 'Evolution API não configurada: confira Configurações → WhatsApp Conexão (endereço, API Key e WhatsApp padrão).',
-            ][wa_provider()] ?? 'Serviço WhatsApp (Baileys) não configurado: confira Configurações → WhatsApp Conexão (endereço do serviço e WhatsApp padrão).';
+                'gowa' => 'GOWA não configurado: confira Configurações → WhatsApp → GOWA (endereço, usuário, senha) e o WhatsApp padrão.',
+            ][wa_connect_provider()] ?? 'Serviço WhatsApp (Baileys) não configurado: confira Configurações → WhatsApp Conexão (endereço do serviço e WhatsApp padrão).';
             throw new RuntimeException($what);
         }
+    }
+
+    /** Cliente preso a uma integração (as chamadas não passam pelo roteador). */
+    public static function forProvider(string $provider, string $instance): self
+    {
+        $api = new self(wa_api_base_url_for($provider) !== '' ? wa_api_base_url_for($provider) : 'unconfigured://' . $provider,
+            wa_api_key_for($provider) !== '' ? wa_api_key_for($provider) : '-', $instance);
+        $api->forcedProvider = $provider;
+        return $api;
     }
 
     /** Chamadas desta instância vão para a API oficial (sem rede até o gateway)? */
     private function isCloud(): bool
     {
         return str_starts_with($this->baseUrl, WA_CLOUD_BASE);
+    }
+
+    /** Chamadas desta instância vão para o GOWA (traduzidas pelo gateway)? */
+    private function isGowa(): bool
+    {
+        return str_starts_with($this->baseUrl, WA_GOWA_BASE);
+    }
+
+    /** O endereço é de uma das integrações (então a chamada passa pelo roteador)? */
+    private function isKnownBase(): bool
+    {
+        if ($this->isCloud() || $this->isGowa()) {
+            return true;
+        }
+        foreach (wa_route_known_bases() as $b) {
+            if ($b === $this->baseUrl) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function url(string $path): string
@@ -743,16 +884,29 @@ final class WhatsAppApi
         }
         $t0 = microtime(true);
 
-        if ($this->isCloud()) {
+        // Roteador: grupo → integração dos grupos; o resto → integração do número.
+        // Só endereço que não é de nenhuma integração conhecida vai direto (cURL abaixo).
+        $provider = $this->forcedProvider;
+        $routedPath = $path;
+        if ($provider === '' && $this->isKnownBase()) {
+            $r = wa_route_call($method, $path, $query, $body);
+            $provider = $r['provider'];
+            $routedPath = $r['path'];
+        }
+        if ($provider !== '') {
             try {
-                $res = wa_cloud_gateway($method, $path, $query, $body, $timeoutSeconds);
+                if (!$this->forcedProvider && $provider !== 'cloud' && $provider !== 'gowa' && rtrim(wa_api_base_url_for($provider), '/') === '') {
+                    throw new RuntimeException(wa_provider_label($provider) . ' não configurado: confira Configurações → WhatsApp Conexão.');
+                }
+                $res = wa_route_dispatch($provider, $method, $routedPath, $query, $body, $timeoutSeconds);
             } catch (Throwable $e) {
-                $this->logEvent($method, $path, $body, null, $t0, $e);
+                integration_log('whatsapp', $method . ' ' . $routedPath, 'error', null, ['query' => $query, 'body' => $body], null, mb_strimwidth($e->getMessage(), 0, 250, ''), 1);
+                $this->logEvent($method, $routedPath, $body, null, $t0, $e);
                 throw $e;
             }
             $okC = $res['status'] >= 200 && $res['status'] < 300;
-            $this->logEvent($method, $path, $body, $res, $t0, null);
-            integration_log('whatsapp', $method . ' ' . $path, $okC ? 'success' : 'error', (int)$res['status'],
+            $this->logEvent($method, $routedPath, $body, $res, $t0, null);
+            integration_log('whatsapp', $method . ' ' . $routedPath, $okC ? 'success' : 'error', (int)$res['status'],
                 ['query' => $query, 'body' => $body], $res['json'] ?? $res['body_raw'], $okC ? null : 'HTTP ' . (string)$res['status'], 1);
             return $res;
         }

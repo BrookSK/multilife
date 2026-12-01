@@ -37,6 +37,7 @@ foreach ($checkboxDefaults as $cbKey) {
 // Endereço do webhook antes de salvar (se mudar, os números conectados são avisados)
 $webhookBefore = function_exists('whatsapp_webhook_public_url') ? whatsapp_webhook_public_url() : '';
 $providerBefore = wa_provider();
+$groupsProviderBefore = wa_groups_provider();
 
 $db = db();
 $db->beginTransaction();
@@ -56,6 +57,13 @@ try {
         if ($key === 'whatsapp.provider' && !isset(WA_PROVIDERS[$val])) {
             continue;
         }
+        // Grupos: '' = a mesma integração das conversas
+        if ($key === 'whatsapp.provider_groups' && $val !== '' && !isset(WA_PROVIDERS[$val])) {
+            continue;
+        }
+        if ($key === 'whatsapp.groups_instance' && $val !== '' && !preg_match('/^[A-Za-z0-9._\-]{1,100}$/', $val)) {
+            continue;
+        }
         $stmt->execute(['k' => $key, 'v' => $val, 'uid' => auth_user_id()]);
     }
 
@@ -69,10 +77,23 @@ try {
 
 // Integração do WhatsApp pode ter mudado (Baileys / Evolution / API oficial)
 wa_provider_reset_cache();
-if (isset($settings['whatsapp.provider']) && wa_provider() !== $providerBefore) {
-    audit_log('update', 'admin_settings', 'whatsapp.provider', ['provider' => $providerBefore], ['provider' => wa_provider()]);
-    flash_set('success', 'Configurações salvas. Integração do WhatsApp agora: ' . wa_provider_label() . '.'
-        . (wa_provider() === 'cloud' ? ' Confira os números e modelos em Configurações → API oficial.' : ''));
+$chatChanged = isset($settings['whatsapp.provider']) && wa_provider() !== $providerBefore;
+$groupsChanged = wa_groups_provider() !== $groupsProviderBefore;
+if ($chatChanged || $groupsChanged) {
+    if ($chatChanged) {
+        audit_log('update', 'admin_settings', 'whatsapp.provider', ['provider' => $providerBefore], ['provider' => wa_provider()]);
+    }
+    if ($groupsChanged) {
+        audit_log('update', 'admin_settings', 'whatsapp.provider_groups', ['provider' => $groupsProviderBefore], ['provider' => wa_groups_provider()]);
+    }
+    $inUse = wa_providers_in_use();
+    flash_set('success', 'Configurações salvas. Conversas: ' . wa_provider_label() . ' · Grupos: ' . wa_provider_label(wa_groups_provider()) . '.'
+        . (in_array('cloud', $inUse, true) ? ' Confira os números e modelos em Configurações → API oficial.' : '')
+        . (in_array('gowa', $inUse, true) ? ' Confira o servidor e conecte os números em Configurações → GOWA.' : '')
+        . (wa_providers_split() && wa_groups_instance() === '' ? ' ⚠️ Ainda não há número de ' . wa_provider_label(wa_groups_provider()) . ' para os grupos.' : ''));
+    if (in_array('gowa', $inUse, true) && wa_gowa_configured()) {
+        wa_gowa_webhook_self_heal(true); // webhook de cada número apontando para o sistema
+    }
     header('Location: /admin_settings.php');
     exit;
 }

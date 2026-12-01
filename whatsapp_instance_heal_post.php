@@ -15,6 +15,7 @@ require_once __DIR__ . '/app/bootstrap.php';
 
 auth_require_login();
 wa_cloud_page_guard('A reconexão sem QR Code');
+wa_service_page_guard('A reconexão pelo monitor');
 session_release();
 
 header('Content-Type: application/json; charset=utf-8');

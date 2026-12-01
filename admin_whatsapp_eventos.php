@@ -360,7 +360,9 @@ if (!$health['ok']) {
 if ($svcError !== '') {
     $globalAlerts[] = ['warn', 'Não foi possível ler a situação dos números no serviço: ' . $svcError];
 }
-if ($lastServiceEvent === null) {
+if (!wa_provider_uses_service()) {
+    // GOWA / Evolution / API oficial: não existe o serviço próprio gravando eventos aqui
+} elseif ($lastServiceEvent === null) {
     $globalAlerts[] = ['warn', 'O serviço ainda não gravou nenhum evento neste banco (versão antiga do serviço ou outro banco).'];
 } elseif (($ago = $secAgo((string)$lastServiceEvent)) !== null && $ago > 900 && wa_event_log_debug_enabled()) {
     $globalAlerts[] = ['warn', 'O serviço não grava nenhum evento ' . wa_watchdog_ago($ago) . ' (normal é a cada 5 min): ele pode estar desligado ou travado.'];

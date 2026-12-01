@@ -36,6 +36,13 @@ function wa_webhook_handle(array $payload): void
         }
         return;
     }
+    // GOWA: grupos, aparelho desconectado/bloqueado, ligações (app/whatsapp_gowa_inbound.php)
+    if (str_starts_with($event, 'gowa.')) {
+        if (function_exists('wa_gowa_handle_event')) {
+            wa_gowa_handle_event($event, $payload);
+        }
+        return;
+    }
 
     // Saúde da conexão (connection.update / qrcode.updated)
     if (function_exists('whatsapp_health_handle_webhook')

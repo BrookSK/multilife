@@ -18,3 +18,5 @@ testes/stress/_resultados/
 # logs arquivados (storage/log_archive, app/integrations.php)
 storage/
 multilife-baileys-integracao.md
+# Guia recebido do servidor GOWA: tem a senha do Basic Auth (nunca no git)
+docs/multilife-gowa-integracao.md

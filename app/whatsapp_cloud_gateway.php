@@ -322,6 +322,12 @@ function wa_cg_send(array $row, string $number, array $content, array $evoMessag
     if ($target['type'] === 'individual' && ($target['to'] ?? ($target['recipient'] ?? '')) === '') {
         return wa_cg_error(400, 'Número de destino inválido: ' . $number);
     }
+    // Grupo lógico: o sistema fala com o grupo principal e a mensagem sai em todas as partes
+    $parts = [];
+    if ($target['type'] === 'group') {
+        $target['group'] = wa_cgl_primary_of($target['group']);
+        $parts = wa_cgl_physical_groups($target['group']);
+    }
     $isTemplate = ($content['type'] ?? '') === 'template';
     $via = $isTemplate ? 'template' : (string)($content['type'] ?? 'text');
 
@@ -350,7 +356,13 @@ function wa_cg_send(array $row, string $number, array $content, array $evoMessag
     if ($quoted !== '' && !$isTemplate) {
         $payload['context'] = ['message_id' => $quoted];
     }
-    $res = wa_cloud_graph('POST', $pnid . '/messages', [], $payload, 30);
+    $fanout = null;
+    if (count($parts) > 1) {
+        $fanout = wa_cgl_fanout($pnid, $target['group'], $parts, $content, $isTemplate ? '' : $quoted);
+        $res = $fanout['res'];
+    } else {
+        $res = wa_cloud_graph('POST', $pnid . '/messages', [], $payload, 30);
+    }
 
     // Recusado na hora por estar fora da janela (registro de janela desatualizado): tenta o modelo
     if (!wa_cloud_ok($res) && wa_cloud_error_code($res) === 131047 && !$isTemplate && isset($opts['fallback']) && is_callable($opts['fallback'])) {
@@ -405,7 +417,13 @@ function wa_cg_send(array $row, string $number, array $content, array $evoMessag
         }
         wa_cloud_echo_queue($instName, $echo);
     }
-    return wa_cg_resp(201, $record + ['cloud' => ['via' => $via, 'wa_id' => $waId]]);
+    $cloudInfo = ['via' => $via, 'wa_id' => $waId];
+    if ($fanout !== null) {
+        $cloudInfo['parts'] = count($parts);
+        $cloudInfo['parts_sent'] = count($fanout['sent']);
+        $cloudInfo['parts_failed'] = $fanout['failed'];
+    }
+    return wa_cg_resp(201, $record + ['cloud' => $cloudInfo]);
 }
 
 /** Acrescenta a citação (resposta) ao conteúdo no formato do sistema. */
@@ -954,23 +972,57 @@ function wa_cg_group_create(array $row, array $body, int $timeoutSeconds): array
         return wa_cg_error(400, 'Informe o nome do grupo.');
     }
     $desc = mb_substr(trim((string)($body['description'] ?? '')), 0, 2048);
+    $c = wa_cg_group_create_physical($row, $subject, $desc, $timeoutSeconds);
+    if (!$c['ok']) {
+        return wa_cg_error((int)$c['status'], (string)$c['error'], $c['request_id'] !== '' ? ['request_id' => $c['request_id']] : []);
+    }
+    $groupId = $c['group_id'];
+    $inviteLink = $c['invite_link'];
+    wa_cgl_register_primary($groupId, $subject);
+
+    // "Participantes" da criação: na API oficial viram convites pelo link. Passam pelo
+    // grupo lógico: até o limite de cada grupo da Meta; o resto vai para novas partes.
+    $invites = ['sent' => 0, 'failed' => [], 'parts_created' => 0];
+    $participants = (array)($body['participants'] ?? []);
+    if ($participants) {
+        $r = wa_cgl_invite($row, $groupId, $participants, ['source' => 'captacao', 'subject' => $subject]);
+        $invites = ['sent' => $r['sent'], 'failed' => $r['failed'], 'parts_created' => $r['parts_created']];
+    }
+    $display = (string)preg_replace('/\D+/', '', (string)($row['cloud_display_phone'] ?? ''));
+    return wa_cg_resp(201, ['id' => wa_cloud_group_jid($groupId), 'subject' => $subject, 'subjectOwner' => $display . '@s.whatsapp.net',
+        'owner' => $display . '@s.whatsapp.net', 'desc' => $desc, 'creation' => time(), 'inviteUrl' => $inviteLink, 'invites' => $invites,
+        'participants' => [['id' => $display . '@s.whatsapp.net', 'admin' => 'superadmin']]]);
+}
+
+/**
+ * Cria UM grupo na Meta e espera o id (a criação é assíncrona: o id chega pelo
+ * webhook ou aparece na lista de grupos). $part = ['primary' => id, 'position' => n]
+ * quando é parte de um grupo lógico.
+ *
+ * @return array{ok:bool, status:int, error:string, group_id:string, invite_link:string, request_id:string}
+ */
+function wa_cg_group_create_physical(array $row, string $subject, string $desc, int $timeoutSeconds, array $part = []): array
+{
     $pnid = (string)$row['cloud_phone_number_id'];
     $instName = (string)$row['instance_name'];
+    $fail = static fn(int $st, string $msg, string $req = ''): array => ['ok' => false, 'status' => $st, 'error' => $msg, 'group_id' => '', 'invite_link' => '', 'request_id' => $req];
     $req = ['messaging_product' => 'whatsapp', 'subject' => $subject, 'join_approval_mode' => 'auto_approve'];
     if ($desc !== '') {
         $req['description'] = $desc;
     }
     $res = wa_cloud_graph('POST', $pnid . '/groups', [], $req, 30);
     if (!wa_cloud_ok($res)) {
-        return wa_cg_meta_error($res, 'A Meta não criou o grupo');
+        $e = wa_cg_meta_error($res, 'A Meta não criou o grupo');
+        return $fail((int)$e['status'], (string)($e['json']['response']['message'] ?? 'A Meta não criou o grupo'));
     }
     $j = (array)$res['json'];
     $groupId = (string)($j['id'] ?? ($j['group_id'] ?? ''));
     $requestId = (string)($j['request_id'] ?? '');
     $inviteLink = (string)($j['invite_link'] ?? '');
     try {
-        db()->prepare('INSERT INTO wa_cloud_group_requests (request_id, instance_name, subject, group_id, invite_link, status) VALUES (?, ?, ?, ?, ?, ?)')
-            ->execute([$requestId !== '' ? $requestId : null, $instName, $subject, $groupId !== '' ? $groupId : null, $inviteLink !== '' ? $inviteLink : null, $groupId !== '' ? 'created' : 'pending']);
+        db()->prepare('INSERT INTO wa_cloud_group_requests (request_id, instance_name, subject, group_id, invite_link, status, primary_group_id, part_position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$requestId !== '' ? $requestId : null, $instName, $subject, $groupId !== '' ? $groupId : null, $inviteLink !== '' ? $inviteLink : null,
+                $groupId !== '' ? 'created' : 'pending', !empty($part['primary']) ? (string)$part['primary'] : null, isset($part['position']) ? (int)$part['position'] : null]);
     } catch (Throwable $e) {}
 
     // A criação é assíncrona: o id chega pelo webhook (ou aparece na lista de grupos)
@@ -985,7 +1037,7 @@ function wa_cg_group_create(array $row, array $body, int $timeoutSeconds): array
                 $r = $st->fetch(PDO::FETCH_ASSOC);
                 if ($r) {
                     if ((string)$r['status'] === 'failed') {
-                        return wa_cg_error(400, 'A Meta não criou o grupo: ' . (string)$r['error']);
+                        return $fail(400, 'A Meta não criou o grupo: ' . (string)$r['error'], $requestId);
                     }
                     $groupId = (string)$r['group_id'];
                     $inviteLink = (string)($r['invite_link'] ?? '');
@@ -1010,7 +1062,7 @@ function wa_cg_group_create(array $row, array $body, int $timeoutSeconds): array
         }
     }
     if ($groupId === '') {
-        return wa_cg_error(504, 'A Meta aceitou criar o grupo "' . $subject . '", mas o id não chegou a tempo. Confira o webhook da API oficial e use "Sincronizar grupos" em instantes.', ['request_id' => $requestId]);
+        return $fail(504, 'A Meta aceitou criar o grupo "' . $subject . '", mas o id não chegou a tempo. Confira o webhook da API oficial e use "Sincronizar grupos" em instantes.', $requestId);
     }
     if ($inviteLink === '') {
         $inv = wa_cloud_graph('GET', $groupId . '/invite_link', [], null, 15);
@@ -1021,21 +1073,16 @@ function wa_cg_group_create(array $row, array $body, int $timeoutSeconds): array
                        WHERE (request_id = ? AND ? <> '') OR (group_id = ?)")
             ->execute([$groupId, $inviteLink, $requestId, $requestId, $groupId]);
     } catch (Throwable $e) {}
-    wa_cloud_group_link_remember($groupId, $inviteLink);
-    wa_event_log('info', 'grupo', 'grupo_criado', ['instance' => $instName, 'jid' => wa_cloud_group_jid($groupId),
-        'summary' => 'Grupo "' . $subject . '" criado pela API oficial' . ($inviteLink !== '' ? ' (link: ' . $inviteLink . ')' : '')]);
-
-    // "Participantes" da criação: na API oficial viram convites pelo link
-    $invites = ['sent' => 0, 'failed' => []];
-    $participants = (array)($body['participants'] ?? []);
-    if ($participants && $inviteLink !== '') {
-        $r = wa_cg_send_invite_batch($row, $groupId, $subject, $inviteLink, $participants);
-        $invites = ['sent' => $r['sent'], 'failed' => $r['failed']];
+    if (empty($part['primary'])) {
+        wa_cloud_group_link_remember($groupId, $inviteLink);
+        wa_event_log('info', 'grupo', 'grupo_criado', ['instance' => $instName, 'jid' => wa_cloud_group_jid($groupId),
+            'summary' => 'Grupo "' . $subject . '" criado pela API oficial' . ($inviteLink !== '' ? ' (link: ' . $inviteLink . ')' : '')]);
+    } else {
+        try {
+            db()->prepare('UPDATE wa_cloud_group_requests SET invite_link = COALESCE(NULLIF(?, \'\'), invite_link) WHERE group_id = ?')->execute([$inviteLink, $groupId]);
+        } catch (Throwable $e) {}
     }
-    $display = (string)preg_replace('/\D+/', '', (string)($row['cloud_display_phone'] ?? ''));
-    return wa_cg_resp(201, ['id' => wa_cloud_group_jid($groupId), 'subject' => $subject, 'subjectOwner' => $display . '@s.whatsapp.net',
-        'owner' => $display . '@s.whatsapp.net', 'desc' => $desc, 'creation' => time(), 'inviteUrl' => $inviteLink, 'invites' => $invites,
-        'participants' => [['id' => $display . '@s.whatsapp.net', 'admin' => 'superadmin']]]);
+    return ['ok' => true, 'status' => 201, 'error' => '', 'group_id' => $groupId, 'invite_link' => $inviteLink, 'request_id' => $requestId];
 }
 
 /** Guarda o link de convite do grupo (whatsapp_groups.invite_link). */
@@ -1111,54 +1158,6 @@ function wa_cg_send_invite(array $row, string $groupId, string $subject, string 
     return ['ok' => $ok, 'error' => $ok ? '' : (string)($r['json']['response']['message'] ?? 'falhou'), 'id' => (string)($r['json']['key']['id'] ?? '')];
 }
 
-/**
- * Envia o convite a cada número. Quem já recebeu convite deste grupo nos últimos
- * 30 dias não recebe de novo (a captação em grupo pediria "adicionar" os mesmos
- * profissionais toda vez), a não ser com $force.
- *
- * @return array{sent:int, failed:array, skipped:int}
- */
-function wa_cg_send_invite_batch(array $row, string $groupId, string $subject, string $link, array $numbers, string $note = '', bool $force = false): array
-{
-    $own = wa_cg_own_keys();
-    $sent = 0;
-    $skipped = 0;
-    $failed = [];
-    $done = [];
-    $already = [];
-    if (!$force) {
-        try {
-            $st = db()->prepare('SELECT contact_key FROM wa_cloud_group_invites WHERE group_id = ? AND invited_at > ?');
-            $st->execute([$groupId, time() - 30 * 86400]);
-            foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $k) {
-                $already[(string)$k] = true;
-            }
-        } catch (Throwable $e) {}
-    }
-    $mark = db()->prepare('INSERT INTO wa_cloud_group_invites (group_id, contact_key, invited_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE invited_at = VALUES(invited_at)');
-    foreach ($numbers as $n) {
-        $n = is_array($n) ? (string)($n['id'] ?? ($n['jid'] ?? '')) : (string)$n;
-        $key = dispatch_member_key($n);
-        if ($key === '' || isset($own[$key]) || isset($done[$key]) || isset($already[$key])) {
-            $skipped++;
-            continue;
-        }
-        $done[$key] = true;
-        $r = wa_cg_send_invite($row, $groupId, $subject, $link, $n, $note);
-        if ($r['ok']) {
-            $sent++;
-            try { $mark->execute([$groupId, $key, time()]); } catch (Throwable $e) {}
-        } else {
-            $failed[] = ['number' => $n, 'error' => $r['error']];
-        }
-        usleep(150000); // ritmo moderado (limite por segundo da Meta)
-    }
-    wa_event_log($failed ? 'warn' : 'info', 'grupo', 'convites_enviados', ['instance' => (string)$row['instance_name'], 'jid' => wa_cloud_group_jid($groupId),
-        'summary' => 'Convites para o grupo "' . $subject . '": ' . $sent . ' enviado(s)' . ($failed ? ', ' . count($failed) . ' com erro' : '') . ($skipped ? ', ' . $skipped . ' ignorado(s)' : ''),
-        'details' => ['falhas' => array_slice($failed, 0, 30)]]);
-    return ['sent' => $sent, 'failed' => $failed, 'skipped' => $skipped];
-}
-
 function wa_cg_group_list(array $row, bool $withParticipants): array
 {
     $pnid = (string)$row['cloud_phone_number_id'];
@@ -1184,15 +1183,25 @@ function wa_cg_group_list(array $row, bool $withParticipants): array
     }
     $out = [];
     $display = (string)preg_replace('/\D+/', '', (string)($row['cloud_display_phone'] ?? ''));
+    // Partes extras de um grupo lógico não aparecem: no sistema o grupo é um só
+    $extra = wa_cgl_extra_part_ids();
+    $groups = array_values(array_filter($groups, static fn($g) => !isset($extra[(string)$g['id']])));
     foreach ($groups as $i => $g) {
-        $item = ['id' => wa_cloud_group_jid((string)$g['id']), 'subject' => (string)($g['subject'] ?? ''), 'subjectOwner' => $display . '@s.whatsapp.net',
+        $gid = (string)$g['id'];
+        $item = ['id' => wa_cloud_group_jid($gid), 'subject' => (string)($g['subject'] ?? ''), 'subjectOwner' => $display . '@s.whatsapp.net',
             'owner' => $display . '@s.whatsapp.net', 'creation' => (int)($g['created_at'] ?? 0), 'desc' => '', 'announce' => false, 'restrict' => false];
         if ($withParticipants && $i < 100) {
-            $info = wa_cg_group_fetch((string)$g['id']);
+            $info = wa_cgl_refresh_part($gid);
             if ($info !== null) {
                 $item['participants'] = $info['participants'];
-                $item['size'] = count($info['participants']);
                 $item['desc'] = $info['desc'];
+                $parts = wa_cgl_parts($gid);
+                if (count($parts) > 1) {
+                    wa_cgl_sync_members($parts, WA_CGL_REFRESH_SECONDS, $gid);
+                    $item['participants'] = array_values(array_filter(wa_cgl_union_participants($row, $gid), static fn($p) => ($p['admin'] ?? '') !== 'superadmin'));
+                    $item['cloudParts'] = count($parts);
+                }
+                $item['size'] = count($item['participants']);
             }
         }
         $out[] = $item;
@@ -1233,18 +1242,27 @@ function wa_cg_group_info(array $row, string $groupJid, bool $onlyParticipants):
     if ($gid === '') {
         return wa_cg_error(400, 'Informe o grupo (groupJid).');
     }
-    $info = wa_cg_group_fetch($gid, $row);
+    $gid = wa_cgl_primary_of($gid);
+    $info = wa_cgl_refresh_part($gid, $row);
     if ($info === null) {
         $res = wa_cloud_graph('GET', $gid, ['fields' => 'subject'], null, 10);
         return wa_cg_meta_error($res, 'Grupo não encontrado na API oficial');
     }
+    // Grupo lógico com várias partes: participantes de todas elas
+    $parts = wa_cgl_parts($gid);
+    $participants = $info['participants'];
+    if (count($parts) > 1) {
+        wa_cgl_sync_members($parts, WA_CGL_REFRESH_SECONDS, $gid);
+        $participants = wa_cgl_union_participants($row, $gid);
+    }
     if ($onlyParticipants) {
-        return wa_cg_resp(200, ['participants' => $info['participants']]);
+        return wa_cg_resp(200, ['participants' => $participants]);
     }
     $display = (string)preg_replace('/\D+/', '', (string)($row['cloud_display_phone'] ?? ''));
-    return wa_cg_resp(200, ['id' => wa_cloud_group_jid($gid), 'subject' => $info['subject'], 'desc' => $info['desc'], 'size' => $info['size'],
+    return wa_cg_resp(200, ['id' => wa_cloud_group_jid($gid), 'subject' => $info['subject'], 'desc' => $info['desc'],
+        'size' => count($parts) > 1 ? count($participants) : $info['size'], 'cloudParts' => count($parts),
         'creation' => $info['creation'], 'owner' => $display . '@s.whatsapp.net', 'announce' => false, 'restrict' => false,
-        'participants' => $info['participants'], 'suspended' => $info['suspended'], 'inviteUrl' => wa_cloud_group_link($gid)]);
+        'participants' => $participants, 'suspended' => $info['suspended'], 'inviteUrl' => wa_cgl_link_with_space($gid)]);
 }
 
 /** add = envia o convite; remove = tira do grupo; promote/demote = não existe na API oficial. */
@@ -1257,54 +1275,61 @@ function wa_cg_group_participants(array $row, string $groupJid, string $action, 
     if ($action === 'promote' || $action === 'demote') {
         return wa_cg_error(400, wa_provider_cannot_reason('group_promote'));
     }
+    $gid = wa_cgl_primary_of($gid);
     if ($action === 'add') {
-        $link = wa_cloud_group_link($gid);
-        if ($link === '') {
-            return wa_cg_error(502, 'Não foi possível obter o link de convite do grupo na Meta.');
-        }
-        $r = wa_cg_send_invite_batch($row, $gid, wa_cg_group_subject($gid), $link, $participants, '', $forceInvite);
+        // Convite pelo link da primeira parte com vaga (cria a próxima parte se todas estiverem cheias)
+        $r = wa_cgl_invite($row, $gid, $participants, ['force' => $forceInvite, 'source' => $forceInvite ? 'manual' : 'captacao']);
         $out = [];
-        foreach ($participants as $p) {
-            $p = is_array($p) ? (string)($p['id'] ?? '') : (string)$p;
-            $fail = null;
-            foreach ($r['failed'] as $f) {
-                if ($f['number'] === $p) {
-                    $fail = $f['error'];
-                }
-            }
-            $out[] = ['jid' => $p, 'status' => $fail === null ? 'invite_sent' : '400', 'error' => $fail];
+        foreach ($r['results'] as $x) {
+            $st = $x['status'] === 'invite_sent' ? 'invite_sent' : ($x['status'] === 'skipped' ? '409' : '400');
+            $out[] = ['jid' => $x['number'], 'status' => $st, 'reason' => $x['reason'], 'part' => $x['part'], 'error' => $x['error'] ?? null];
         }
+        $extra = ['participants' => $out, 'skippedReasons' => $r['reasons'], 'partsCreated' => $r['parts_created']];
         if ($r['sent'] === 0 && $r['failed']) {
-            return wa_cg_error(400, 'Nenhum convite enviado: ' . (string)$r['failed'][0]['error'], ['participants' => $out]);
+            return wa_cg_error(400, 'Nenhum convite enviado: ' . (string)$r['failed'][0]['error'], $extra);
         }
-        return wa_cg_resp(200, ['updateParticipants' => $out, 'invitesSent' => $r['sent'], 'note' => wa_provider_cannot_reason('group_add_members')]);
+        return wa_cg_resp(200, ['updateParticipants' => $out, 'invitesSent' => $r['sent'], 'skipped' => $r['skipped'], 'skippedReasons' => $r['reasons'],
+            'failed' => $r['failed'], 'partsCreated' => $r['parts_created'], 'note' => wa_provider_cannot_reason('group_add_members')]);
     }
     if ($action === 'remove') {
-        $users = [];
+        // Cada pessoa sai da parte onde está (sem registro: tenta a principal)
+        $parts = wa_cgl_parts($gid);
+        $index = wa_cgl_member_index($parts);
+        $byGroup = [];
         foreach ($participants as $p) {
             $p = is_array($p) ? (string)($p['id'] ?? '') : (string)$p;
             $t = wa_cloud_target($p);
             if (!empty($t['to'])) {
-                $users[] = ['user' => $t['to']];
+                $u = ['user' => $t['to']];
             } elseif (!empty($t['recipient'])) {
-                $users[] = ['user_id' => $t['recipient']];
+                $u = ['user_id' => $t['recipient']];
+            } else {
+                continue;
             }
+            $m = $index['k' . wa_cgl_key($p)] ?? null;
+            $in = $m !== null && (string)$m['status'] !== 'left' ? (string)$m['group_id'] : $gid;
+            $byGroup[$in][] = ['u' => $u, 'jid' => $p];
         }
-        if (!$users) {
+        if (!$byGroup) {
             return wa_cg_error(400, 'Nenhum participante válido para remover.');
         }
-        $removed = 0;
+        $done = [];
         $last = null;
-        foreach (array_chunk($users, 8) as $chunk) {
-            $last = wa_cloud_graph('DELETE', $gid . '/participants', [], ['messaging_product' => 'whatsapp', 'participants' => $chunk], 20);
-            if (wa_cloud_ok($last)) {
-                $removed += count($chunk);
+        foreach ($byGroup as $partId => $list) {
+            foreach (array_chunk($list, 8) as $chunk) {
+                $last = wa_cloud_graph('DELETE', $partId . '/participants', [], ['messaging_product' => 'whatsapp', 'participants' => array_column($chunk, 'u')], 20);
+                if (wa_cloud_ok($last)) {
+                    foreach ($chunk as $c) {
+                        $done[] = ['jid' => (string)($c['u']['user'] ?? $c['u']['user_id']), 'status' => '200'];
+                        wa_cgl_member_event((string)$partId, $c['jid'], '', false);
+                    }
+                }
             }
         }
-        if ($removed === 0 && $last !== null) {
+        if (!$done && $last !== null) {
             return wa_cg_meta_error($last, 'Não foi possível remover');
         }
-        return wa_cg_resp(200, ['updateParticipants' => array_map(static fn($u) => ['jid' => (string)($u['user'] ?? $u['user_id']), 'status' => '200'], $users)]);
+        return wa_cg_resp(200, ['updateParticipants' => $done]);
     }
     return wa_cg_error(400, 'Ação de participante desconhecida: ' . $action);
 }
@@ -1316,8 +1341,31 @@ function wa_cg_group_update(array $row, string $groupJid, array $fields): array
     if ($gid === '' || !$fields) {
         return wa_cg_error(400, 'Informe o grupo e o novo valor.');
     }
-    $res = wa_cloud_graph('POST', $gid, [], ['messaging_product' => 'whatsapp'] + $fields, 15);
-    return wa_cloud_ok($res) ? wa_cg_resp(200, ['update' => 'success']) : wa_cg_meta_error($res, 'Grupo não atualizado');
+    // Grupo lógico: muda em todas as partes (as extras ficam com "· parte N" no nome)
+    $primary = wa_cgl_primary_of($gid);
+    $first = null;
+    $failed = 0;
+    foreach (wa_cgl_parts($primary) as $i => $p) {
+        $f = $fields;
+        if (isset($f['subject']) && $i > 0) {
+            $f['subject'] = wa_cgl_part_subject((string)$fields['subject'], (int)$p['position']);
+        }
+        $res = wa_cloud_graph('POST', $p['group_id'], [], ['messaging_product' => 'whatsapp'] + $f, 15);
+        if ($i === 0) {
+            $first = $res;
+        }
+        if (!wa_cloud_ok($res)) {
+            $failed++;
+        } elseif (isset($f['subject'])) {
+            try {
+                db()->prepare('UPDATE wa_cloud_group_shards SET subject = ? WHERE group_id = ?')->execute([mb_substr((string)$f['subject'], 0, 190), $p['group_id']]);
+            } catch (Throwable $e) {}
+        }
+    }
+    if ($first === null || !wa_cloud_ok($first)) {
+        return wa_cg_meta_error($first ?? ['status' => 0], 'Grupo não atualizado');
+    }
+    return wa_cg_resp(200, ['update' => 'success'] + ($failed ? ['partsFailed' => $failed] : []));
 }
 
 function wa_cg_group_picture(array $row, string $groupJid, string $image): array
@@ -1330,9 +1378,13 @@ function wa_cg_group_picture(array $row, string $groupJid, string $image): array
     if ($file['mime'] !== 'image/jpeg') {
         return wa_cg_error(400, 'A foto do grupo na API oficial precisa ser JPEG quadrado (mínimo 192 x 192).');
     }
-    $res = wa_cloud_graph('POST', $gid, [], null, 30, ['multipart' => ['messaging_product' => 'whatsapp',
-        'file' => ['bin' => $file['bin'], 'mime' => 'image/jpeg', 'name' => 'grupo.jpg']]]);
-    return wa_cloud_ok($res) ? wa_cg_resp(200, ['update' => 'success']) : wa_cg_meta_error($res, 'Foto não atualizada');
+    $first = null;
+    foreach (wa_cgl_physical_groups($gid) as $partId) {
+        $res = wa_cloud_graph('POST', $partId, [], null, 30, ['multipart' => ['messaging_product' => 'whatsapp',
+            'file' => ['bin' => $file['bin'], 'mime' => 'image/jpeg', 'name' => 'grupo.jpg']]]);
+        $first = $first ?? $res;
+    }
+    return $first !== null && wa_cloud_ok($first) ? wa_cg_resp(200, ['update' => 'success']) : wa_cg_meta_error($first ?? ['status' => 0], 'Foto não atualizada');
 }
 
 function wa_cg_group_invite(array $row, string $groupJid, bool $reset): array
@@ -1341,7 +1393,20 @@ function wa_cg_group_invite(array $row, string $groupJid, bool $reset): array
     if ($gid === '') {
         return wa_cg_error(400, 'Informe o grupo (groupJid).');
     }
-    $link = wa_cloud_group_link($gid, $reset);
+    $primary = wa_cgl_primary_of($gid);
+    if ($reset) {
+        // Novo link em todas as partes (o antigo deixa de funcionar)
+        foreach (wa_cgl_parts($primary) as $p) {
+            $l = wa_cloud_group_link($p['group_id'], true);
+            if ($l !== '' && $p['group_id'] !== $primary) {
+                try {
+                    db()->prepare('UPDATE wa_cloud_group_shards SET invite_link = ? WHERE group_id = ?')->execute([$l, $p['group_id']]);
+                } catch (Throwable $e) {}
+            }
+        }
+    }
+    // Link de uma parte que ainda tem vaga
+    $link = wa_cgl_link_with_space($primary);
     if ($link === '') {
         return wa_cg_error(502, 'A Meta não devolveu o link de convite.');
     }
@@ -1351,15 +1416,15 @@ function wa_cg_group_invite(array $row, string $groupJid, bool $reset): array
 function wa_cg_group_send_invites(array $row, string $groupJid, array $numbers, string $description): array
 {
     $gid = wa_cg_group_id($groupJid);
-    $link = $gid !== '' ? wa_cloud_group_link($gid) : '';
-    if ($link === '') {
-        return wa_cg_error(400, 'Grupo sem link de convite.');
+    if ($gid === '') {
+        return wa_cg_error(400, 'Informe o grupo (groupJid).');
     }
-    $r = wa_cg_send_invite_batch($row, $gid, wa_cg_group_subject($gid), $link, $numbers, $description, true);
+    $r = wa_cgl_invite($row, $gid, $numbers, ['force' => true, 'note' => $description, 'source' => 'manual']);
     if ($r['sent'] === 0 && $r['failed']) {
         return wa_cg_error(400, 'Nenhum convite enviado: ' . (string)$r['failed'][0]['error']);
     }
-    return wa_cg_resp(200, ['send' => true, 'inviteUrl' => $link, 'sent' => $r['sent'], 'failed' => $r['failed']]);
+    return wa_cg_resp(200, ['send' => true, 'inviteUrl' => wa_cgl_link_with_space(wa_cgl_primary_of($gid)), 'sent' => $r['sent'], 'failed' => $r['failed'],
+        'skippedReasons' => $r['reasons'], 'partsCreated' => $r['parts_created']]);
 }
 
 function wa_cg_group_delete(array $row, string $groupJid): array
@@ -1368,6 +1433,17 @@ function wa_cg_group_delete(array $row, string $groupJid): array
     if ($gid === '') {
         return wa_cg_error(400, 'Informe o grupo (groupJid).');
     }
-    $res = wa_cloud_graph('DELETE', $gid, [], null, 20);
-    return wa_cloud_ok($res) ? wa_cg_resp(200, ['deleted' => true]) : wa_cg_meta_error($res, 'Grupo não excluído');
+    // Exclui todas as partes na Meta (o histórico de mensagens continua no sistema)
+    $primary = wa_cgl_primary_of($gid);
+    $parts = wa_cgl_parts($primary);
+    $first = null;
+    foreach (array_reverse($parts) as $p) {
+        $res = wa_cloud_graph('DELETE', $p['group_id'], [], null, 20);
+        if ($p['group_id'] === $primary) {
+            $first = $res;
+        } elseif (wa_cloud_ok($res)) {
+            wa_cgl_forget_part($p['group_id']);
+        }
+    }
+    return $first !== null && wa_cloud_ok($first) ? wa_cg_resp(200, ['deleted' => true, 'parts' => count($parts)]) : wa_cg_meta_error($first ?? ['status' => 0], 'Grupo não excluído');
 }

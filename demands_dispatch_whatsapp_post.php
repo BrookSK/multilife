@@ -660,6 +660,10 @@ if (count($groups) === 0) {
         ");
         $allInstForGroup->execute(['captador' => $captadorInstanceName]);
         $instRows = $allInstForGroup->fetchAll(PDO::FETCH_ASSOC);
+        // Grupos numa integração própria (Configurações → WhatsApp Conexão → Grupos): só números dela
+        if (function_exists('wa_instance_is_groups')) {
+            $instRows = array_values(array_filter($instRows, static fn($r) => wa_instance_is_groups((string)($r['instance_name'] ?? ''))));
+        }
         $skippedUnhealthy = [];
         
         foreach ($instRows as $instRow) {
@@ -770,6 +774,10 @@ if (count($groups) === 0) {
         }
         
         // Se nenhuma instância está conectada, mostrar erro com orientação clara
+        if ($instanceName === '' && function_exists('wa_providers_split') && wa_providers_split() && !$instRows) {
+            dispatch_abort('Os grupos estão configurados para usar ' . wa_provider_label(wa_groups_provider()) . ', mas não há nenhum número dessa integração no sistema. '
+                . 'Cadastre/conecte um número dela (Configurações → WhatsApp) ou volte os grupos para a mesma integração das conversas.');
+        }
         if ($instanceName === '') {
             dispatch_abort('Nenhuma instância WhatsApp disponível para criar o grupo'
                 . ($skippedUnhealthy ? ' (' . implode('; ', $skippedUnhealthy) . ')' : '')
@@ -836,6 +844,9 @@ if (count($groups) === 0) {
         $stmtAllInst->execute([$captadorInstanceName]);
         foreach ($stmtAllInst->fetchAll(PDO::FETCH_COLUMN) as $otherInst) {
             if ($otherInst === '' || in_array($otherInst, $instancesToTry, true)) {
+                continue;
+            }
+            if (function_exists('wa_instance_is_groups') && !wa_instance_is_groups((string)$otherInst)) {
                 continue;
             }
             if (whatsapp_health_is_blocking(whatsapp_health_status((string)$otherInst)['level'])) {
@@ -1545,6 +1556,10 @@ try {
     ");
     $allInstances->execute(['owner' => $ownerInstanceName, 'captador' => $captadorInstanceName]);
     $instances = $allInstances->fetchAll();
+    // Captação em grupo: só os números da integração dos grupos enviam no grupo
+    if (!$cloudDirect && function_exists('wa_instance_is_groups')) {
+        $instances = array_values(array_filter($instances, static fn($r) => wa_instance_is_groups((string)($r['instance_name'] ?? ''))));
+    }
     
     $baseUrl = (string)wa_api_base_url();
     $apiKey = (string)wa_api_key();

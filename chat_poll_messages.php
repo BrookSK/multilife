@@ -113,7 +113,7 @@ try {
     // API oficial: a falha de entrega chega segundos depois do envio, para mensagens
     // que já estão na tela. Devolve as falhas recentes desta conversa.
     $failed = [];
-    if (function_exists('wa_is_cloud') && wa_is_cloud() && chat_send_error_column()) {
+    if (function_exists('wa_provider_in_use') && wa_provider_in_use('cloud') && chat_send_error_column()) {
         try {
             $stF = db()->prepare("SELECT id, external_message_id, send_error FROM chat_messages
                                   WHERE remote_jid = ? AND from_me = 1 AND send_error IS NOT NULL AND message_timestamp > ?" . $instSql . "

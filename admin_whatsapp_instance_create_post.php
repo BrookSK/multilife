@@ -87,6 +87,7 @@ $stmt->execute([
     'webhook_url' => $webhook !== '' ? $webhook : null,
     'created_by' => $userId
 ]);
+wa_instance_provider_remember($instanceName, wa_connect_provider());
 
 flash_set('success', 'Instância criada e salva no sistema.');
 header('Location: /admin_settings.php');

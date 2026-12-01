@@ -291,6 +291,11 @@ function dispatch_find_group(string $specialty, string $city, string $state, ?st
         if (location_normalize((string)$g['city']) !== $cityN) {
             continue;
         }
+        // Grupo de outra integração (ex.: grupo do Baileys com os grupos agora na API oficial): não reaproveita
+        if (function_exists('wa_group_matches_groups_provider')
+            && !wa_group_matches_groups_provider((string)$g['evolution_group_jid'], (string)($g['instance_name'] ?? ''))) {
+            continue;
+        }
         if ($hasZones) {
             $gZone = location_normalize_zone((string)($g['zone'] ?? ''), $city, $state);
             if ($gZone === null) {

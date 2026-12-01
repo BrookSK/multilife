@@ -89,17 +89,31 @@ echo '<div class="wacMuted">Integração direta com a Meta (Cloud API): sem QR C
 echo '<a class="btn" href="/admin_settings.php">← Configurações</a>';
 echo '</div>';
 
-// Integração em uso
-if (!$isCloud) {
+// Integração em uso (conversas e grupos podem ser diferentes)
+$cloudChat = $isCloud;
+$cloudGroups = wa_groups_is_cloud();
+$cloudReady = $configured && $instances;
+$cloudBtn = static function (string $scope, string $label, string $confirm, bool $primary) use ($cloudReady): string {
+    return '<form method="post" action="/admin_whatsapp_cloud_post.php" style="margin:0" onsubmit="return confirm(\'' . h(addslashes($confirm)) . '\')">'
+        . '<input type="hidden" name="action" value="set_provider"><input type="hidden" name="provider" value="cloud"><input type="hidden" name="scope" value="' . h($scope) . '">'
+        . '<button class="btn' . ($primary ? ' btnPrimary' : '') . '" type="submit"' . ($cloudReady ? '' : ' disabled title="Cadastre as credenciais e pelo menos um número primeiro"') . '>' . h($label) . '</button></form>';
+};
+if (!$cloudChat && !$cloudGroups) {
     echo '<div class="wacBanner wacWarn"><strong>A integração em uso agora é: ' . h(wa_provider_label()) . '.</strong> '
-        . 'Configure tudo abaixo e, quando estiver pronto, ative a API oficial (o sistema passa a enviar e receber por ela).';
-    echo '<form method="post" action="/admin_whatsapp_cloud_post.php" style="margin-top:10px" onsubmit="return confirm(\'Passar a usar a API oficial do WhatsApp em todo o sistema?\')">';
-    echo '<input type="hidden" name="action" value="set_provider"><input type="hidden" name="provider" value="cloud">';
-    echo '<button class="btn btnPrimary" type="submit"' . ($configured && $instances ? '' : ' disabled title="Cadastre as credenciais e pelo menos um número primeiro"') . '>Usar a API oficial agora</button>';
-    echo '</form></div>';
+        . 'Configure tudo abaixo e, quando estiver pronto, escolha onde usar a API oficial.';
+    echo '<div class="wacRow" style="margin-top:10px">';
+    echo $cloudBtn('groups', 'Usar só para os grupos', 'Os grupos (captação em grupo, convites) passam a sair pela API oficial. As conversas continuam pelo ' . wa_provider_label() . '.', true);
+    echo $cloudBtn('chat', 'Usar para as conversas', 'Conversas, avisos automáticos e captação direta passam a sair pela API oficial.', false);
+    echo '</div></div>';
+} elseif ($cloudChat && $cloudGroups) {
+    echo '<div class="wacBanner wacOk"><strong>✅ A API oficial está em uso para tudo.</strong> Chat, captação, avisos automáticos e grupos saem pela Meta. '
+        . 'Para usar outra integração nas conversas ou nos grupos: Configurações → WhatsApp Conexão → Integração.</div>';
+} elseif ($cloudGroups) {
+    echo '<div class="wacBanner wacOk"><strong>✅ A API oficial está em uso nos grupos.</strong> As conversas (chat privado, avisos automáticos) saem pelo ' . h(wa_provider_label()) . '. '
+        . 'Número dos grupos: <strong>' . h(wa_groups_instance() !== '' ? wa_groups_instance() : 'nenhum cadastrado') . '</strong> (troque em Configurações → WhatsApp Conexão → Integração).</div>';
 } else {
-    echo '<div class="wacBanner wacOk"><strong>✅ A API oficial está em uso.</strong> Chat, captação, avisos automáticos e grupos saem pela Meta. '
-        . 'Para voltar ao Baileys ou à Evolution: Configurações → WhatsApp Conexão → Integração.</div>';
+    echo '<div class="wacBanner wacOk"><strong>✅ A API oficial está em uso nas conversas.</strong> Os grupos saem pelo ' . h(wa_provider_label(wa_groups_provider())) . '.';
+    echo '<div class="wacRow" style="margin-top:10px">' . $cloudBtn('groups', 'Usar também nos grupos', 'Os grupos passam a sair pela API oficial (limite de 8 por grupo, convite por link).', false) . '</div></div>';
 }
 
 // Resultado do teste de envio
@@ -282,13 +296,49 @@ echo '<form method="post" action="/admin_whatsapp_cloud_post.php"><input type="h
 echo '<label style="display:flex !important;gap:10px;align-items:flex-start;font-weight:600"><input type="radio" name="captacao_mode" value="direct"' . ($mode === 'direct' ? ' checked' : '') . ' style="margin-top:4px">'
     . '<span>Direto para cada profissional (recomendado)<span class="helpText" style="display:block;font-weight:400">A mesma lista de profissionais da especialidade/região que entrava no grupo recebe a captação numa conversa privada, com o botão <strong>"Tenho interesse"</strong>. Tocar no botão ou reagir à mensagem coloca o profissional na Lista de Espera. Fora das 24 h sai o modelo "Captação".</span></span></label>';
 echo '<label style="display:flex !important;gap:10px;align-items:flex-start;font-weight:600"><input type="radio" name="captacao_mode" value="group"' . ($mode === 'group' ? ' checked' : '') . ' style="margin-top:4px">'
-    . '<span>Em grupo (limitado)<span class="helpText" style="display:block;font-weight:400">Grupo da API oficial tem no máximo <strong>' . WA_CLOUD_GROUP_MAX_PARTICIPANTS . ' participantes</strong> e ninguém é adicionado direto: cada profissional recebe o link de convite e só vê a captação depois de entrar. Serve só para grupos pequenos.</span></span></label>';
+    . '<span>Em grupo<span class="helpText" style="display:block;font-weight:400">Grupo da API oficial tem no máximo <strong>' . WA_CLOUD_GROUP_MAX_PARTICIPANTS . ' participantes</strong> e ninguém é adicionado direto: cada profissional recebe o link de convite e só vê a captação depois de entrar. '
+    . 'Por isso o sistema usa <strong>grupos ligados</strong>: para 80 profissionais da mesma especialidade/cidade/zona são criados 10 grupos na Meta, mas no sistema é <strong>um grupo só</strong> (a captação sai em todos e a reação em qualquer um vai para a Lista de Espera). Veja "Grupos e convites" abaixo.</span></span></label>';
 echo '<div><button class="btn btnPrimary" type="submit">Salvar</button></div></form>';
 echo '</section>';
 
-// ---------- 6. Teste ----------
+// ---------- 6. Grupos e convites ----------
+$autoOn = wa_cloud_auto_invite_enabled();
+$lastAuto = (int)wa_cloud_setting('auto_invite_last_at', '0');
+echo '<section class="wacCard" id="grupos">';
+echo '<h2><span class="wacStep">6</span> Grupos e convites</h2>';
+echo '<p class="wacHelp">A Meta limita cada grupo a ' . WA_CLOUD_GROUP_MAX_PARTICIPANTS . ' participantes. O sistema junta vários grupos da Meta (partes) num grupo só: '
+    . 'quando uma parte enche, cria a próxima ("Nome · parte 2"...) e manda o link dela. Mensagens enviadas pelo sistema saem em todas as partes; o que chega de qualquer parte aparece no mesmo chat. '
+    . 'Os convites podem ser enviados à mão (Chat → grupo → Gerenciar) ou sozinhos, pelo cron, para os profissionais da especialidade/cidade/zona de cada grupo.</p>';
+echo '<p class="wacHelp" style="color:#854d0e">Convite para quem não falou com o número nas últimas 24 h sai pelo modelo "Convite para grupo" (precisa estar aprovado) e cada um é <strong>cobrado pela Meta</strong>. Use o limite diário para controlar o custo.</p>';
+echo '<form method="post" action="/admin_whatsapp_cloud_post.php"><input type="hidden" name="action" value="save_group_settings">';
+echo '<div class="wacGrid">';
+echo '<label>Pessoas por grupo da Meta (sem contar o número da empresa)<input name="group_max_participants" type="number" min="1" max="' . WA_CLOUD_GROUP_MAX_PARTICIPANTS . '" value="' . wa_cloud_group_max() . '">'
+    . '<span class="helpText">Padrão ' . WA_CLOUD_GROUP_MAX_PARTICIPANTS . '. Se a Meta recusar a entrada do 8º, use 7.</span></label>';
+echo '<label>Convite sem resposta guarda a vaga por (horas)<input name="invite_hold_hours" type="number" min="1" max="720" value="' . wa_cloud_invite_hold_hours() . '">'
+    . '<span class="helpText">Depois disso a vaga volta a ficar livre para outro profissional.</span></label>';
+echo '</div>';
+echo '<label style="display:flex !important;gap:10px;align-items:flex-start;font-weight:600"><input type="checkbox" name="auto_invite" value="1"' . ($autoOn ? ' checked' : '') . ' style="margin-top:4px;flex:0 0 18px;width:18px;height:18px">'
+    . '<span>Enviar convites automáticos<span class="helpText" style="display:block;font-weight:400">A cada 30 min o cron convida, em cada grupo com especialidade e cidade, os profissionais compatíveis que ainda não foram convidados (no máximo ' . WA_CGL_AUTO_PER_RUN . ' por rodada). Quem não entrar recebe de novo só depois de ' . WA_CGL_REINVITE_DAYS . ' dias.</span></span></label>';
+echo '<div class="wacGrid">';
+echo '<label>Máximo de convites automáticos por dia<input name="auto_invite_daily_limit" type="number" min="1" max="5000" value="' . wa_cloud_auto_invite_daily_limit() . '"></label>';
+echo '</div>';
+echo '<label style="display:flex !important;gap:10px;align-items:flex-start;font-weight:600"><input type="checkbox" name="invite_team" value="1"' . (wa_cloud_invite_team() ? ' checked' : '') . ' style="margin-top:4px;flex:0 0 18px;width:18px;height:18px">'
+    . '<span>Convidar também a equipe (gestores de captação)<span class="helpText" style="display:block;font-weight:400">Desligado: a equipe acompanha os grupos pelo chat do sistema e não ocupa vaga dos profissionais.</span></span></label>';
+echo '<div><button class="btn btnPrimary" type="submit">Salvar</button></div></form>';
+echo '<div class="wacRow" style="margin-top:12px;border-top:1px solid hsl(var(--border));padding-top:12px">';
+echo '<form method="post" action="/admin_whatsapp_cloud_post.php" onsubmit="return confirm(\'Enviar agora os convites para os profissionais compatíveis de todos os grupos? (respeita o limite diário)\')"><input type="hidden" name="action" value="run_auto_invites"><button class="btn" type="submit"' . ($instances ? '' : ' disabled') . '>Rodar convites automáticos agora</button></form>';
+echo '<span class="wacMuted">Hoje: ' . wa_cloud_auto_invites_today() . ' de ' . wa_cloud_auto_invite_daily_limit() . ' convite(s) automático(s)'
+    . ($lastAuto ? ' · última rodada ' . h(date('d/m H:i', $lastAuto)) : '') . '</span>';
+echo '</div>';
+$lastRes = wa_cloud_setting('auto_invite_last_result', '');
+if ($lastRes !== '') {
+    echo '<p class="wacMuted" style="margin-top:6px">' . h($lastRes) . '</p>';
+}
+echo '</section>';
+
+// ---------- 7. Teste ----------
 echo '<section class="wacCard">';
-echo '<h2><span class="wacStep">6</span> Teste de envio</h2>';
+echo '<h2><span class="wacStep">7</span> Teste de envio</h2>';
 echo '<p class="wacHelp">Manda uma mensagem de verdade. Se a pessoa não falou com o número nas últimas 24 h, sai pelo modelo de Aviso (precisa estar aprovado).</p>';
 echo '<form method="post" action="/admin_whatsapp_cloud_post.php"><input type="hidden" name="action" value="send_test">';
 echo '<div class="wacGrid">';

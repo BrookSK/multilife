@@ -31,7 +31,7 @@ try {
     $url = $baseUrl . '/group/fetchAllGroups/' . urlencode($instanceName) . '?getParticipants=true';
     
     // API oficial: a lista de todos os grupos com participantes custa uma consulta por grupo; vai direto ao grupo
-    $raw1 = wa_is_cloud() ? ['body' => '', 'status' => 0] : wa_raw_request('GET', $url, null, 15);
+    $raw1 = wa_groups_is_cloud() ? ['body' => '', 'status' => 0] : wa_raw_request('GET', $url, null, 15);
     $response = $raw1['body'];
     $httpCode = $raw1['status'];
     

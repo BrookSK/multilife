@@ -27,6 +27,10 @@ $apiKey = wa_api_key();
 $_currentUserId = (int)($_SESSION['auth_user_id'] ?? 0);
 $_userInst = whatsapp_get_user_instance($_currentUserId);
 $instanceName = $_userInst ? $_userInst['instance_name'] : wa_default_instance();
+// Grupos numa integração própria: o grupo nasce num número dela
+if (function_exists('wa_groups_instance_for')) {
+    $instanceName = wa_groups_instance_for((string)$instanceName);
+}
 
 if (empty($baseUrl) || empty($apiKey) || empty($instanceName)) {
     flash_set('error', 'API do WhatsApp não configurada.');

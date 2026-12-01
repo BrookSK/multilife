@@ -557,7 +557,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 'subject' => $groupName,
                 'description' => 'Grupo criado pelo sistema MultiLife',
                 // API oficial: ninguém é adicionado na criação (só por link de convite)
-                'participants' => wa_is_cloud() ? [] : ['5517991253062']
+                'participants' => wa_groups_is_cloud() ? [] : ['5517991253062']
             ]);
             
             
@@ -620,11 +620,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         // Também salvar na tabela whatsapp_groups para captação
                         try {
                             $stmtWg = db()->prepare(
-                                'INSERT INTO whatsapp_groups (name, evolution_group_jid, contacts_count, specialty, state, status) VALUES (:n, :jid, 1, :sp, :st, \'active\') ON DUPLICATE KEY UPDATE name = VALUES(name), specialty = VALUES(specialty), state = VALUES(state)'
+                                'INSERT INTO whatsapp_groups (name, evolution_group_jid, instance_name, contacts_count, specialty, state, status) VALUES (:n, :jid, :inst, 1, :sp, :st, \'active\') ON DUPLICATE KEY UPDATE name = VALUES(name), specialty = VALUES(specialty), state = VALUES(state)'
                             );
                             $stmtWg->execute([
                                 'n' => $groupName,
                                 'jid' => $groupJid,
+                                // número da integração dos grupos (o roteador cria o grupo nele)
+                                'inst' => function_exists('wa_groups_instance_for') ? wa_groups_instance_for((string)$instanceName) : $instanceName,
                                 'sp' => $specialty,
                                 'st' => $location,
                             ]);
@@ -3282,7 +3284,7 @@ if (empty($selectedChat)) {
     // }
     
     // API oficial: janela de 24 h da conversa privada (mensagem livre x modelo aprovado)
-    if (wa_is_cloud() && strpos($selectedChat, '@g.us') === false && wa_cloud_instance($instanceName) !== null) {
+    if (wa_provider_in_use('cloud') && strpos($selectedChat, '@g.us') === false && wa_cloud_instance($instanceName) !== null) {
         $winLeft = wa_cloud_window_remaining($instanceName, $selectedChat);
         if ($winLeft > WA_CLOUD_WINDOW_MARGIN) {
             echo '<div class="whatsapp-window-bar wa-win-open">🟢 Conversa aberta pela API oficial até ' . h(date('d/m H:i', time() + $winLeft)) . ' (24 h depois da última mensagem do contato).</div>';

@@ -77,9 +77,9 @@ if (!is_array($meta) || ($meta['object'] ?? '') !== 'whatsapp_business_account')
     exit;
 }
 
-// Com a API oficial desligada (outra integração em uso), registra e não processa
-if (!wa_is_cloud()) {
-    wa_event_log('warn', 'webhook', 'ignorado_integracao', ['summary' => 'Evento da API oficial recebido, mas a integração em uso é ' . wa_provider_label() . ': ignorado']);
+// API oficial fora de uso (nem nas conversas nem nos grupos): registra e não processa
+if (!wa_provider_in_use('cloud')) {
+    wa_event_log('warn', 'webhook', 'ignorado_integracao', ['summary' => 'Evento da API oficial recebido, mas a integração em uso é ' . wa_provider_label() . ' (conversas) / ' . wa_provider_label(wa_groups_provider()) . ' (grupos): ignorado']);
     http_response_code(200);
     exit;
 }

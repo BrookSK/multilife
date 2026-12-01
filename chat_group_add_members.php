@@ -47,9 +47,23 @@ try {
     $httpCode = $rawRes['status'];
     
     if ($httpCode === 200 || $httpCode === 201) {
-        flash_set('success', wa_provider_can('group_add_members')
-            ? 'Participantes adicionados com sucesso!'
-            : 'Convite com o link do grupo enviado para ' . (int)($rawRes['json']['invitesSent'] ?? count($formattedParticipants)) . ' pessoa(s). Elas entram no grupo ao tocar no link.');
+        $j = is_array($rawRes['json'] ?? null) ? $rawRes['json'] : [];
+        if (wa_provider_can('group_add_members')) {
+            $msg = 'Participantes adicionados com sucesso!';
+        } else {
+            $msg = 'Convite com o link do grupo enviado para ' . (int)($j['invitesSent'] ?? count($formattedParticipants)) . ' pessoa(s). Elas entram no grupo ao tocar no link.';
+            $why = function_exists('wa_cgl_reasons_text') ? wa_cgl_reasons_text((array)($j['skippedReasons'] ?? [])) : '';
+            if ($why !== '') {
+                $msg .= ' Não convidados: ' . $why . '.';
+            }
+            if (!empty($j['partsCreated'])) {
+                $msg .= ' O grupo encheu: ' . (int)$j['partsCreated'] . ' parte(s) nova(s) criada(s) na Meta (no sistema continua um grupo só).';
+            }
+            if (!empty($j['failed'])) {
+                $msg .= ' ' . count((array)$j['failed']) . ' com erro: ' . (string)($j['failed'][0]['error'] ?? '');
+            }
+        }
+        flash_set('success', $msg);
         audit_log('update', 'chat_groups', $groupId, null, ['action' => 'add_members', 'participants' => $formattedParticipants]);
     } else {
         flash_set('error', 'Erro ao adicionar participantes: ' . wa_api_error_message(['status' => $httpCode, 'json' => $rawRes['json'], 'body_raw' => $rawRes['body'] !== '' ? $rawRes['body'] : $rawRes['error']]));

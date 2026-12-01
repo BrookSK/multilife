@@ -139,6 +139,23 @@ try {
             $back('success', 'Forma de envio da captação salva.');
             break;
 
+        case 'save_group_settings':
+            $max = (int)($_POST['group_max_participants'] ?? WA_CLOUD_GROUP_MAX_PARTICIPANTS);
+            $hold = (int)($_POST['invite_hold_hours'] ?? 72);
+            $daily = (int)($_POST['auto_invite_daily_limit'] ?? 200);
+            wa_cloud_setting_save('group_max_participants', (string)max(1, min(WA_CLOUD_GROUP_MAX_PARTICIPANTS, $max)));
+            wa_cloud_setting_save('invite_hold_hours', (string)max(1, min(720, $hold)));
+            wa_cloud_setting_save('auto_invite_daily_limit', (string)max(1, min(5000, $daily)));
+            wa_cloud_setting_save('auto_invite', !empty($_POST['auto_invite']) ? '1' : '0');
+            wa_cloud_setting_save('invite_team', !empty($_POST['invite_team']) ? '1' : '0');
+            $back('success', 'Configuração de grupos e convites salva.' . (!empty($_POST['auto_invite']) ? ' Os convites automáticos começam na próxima rodada do cron (até 30 min).' : ''), '#grupos');
+            break;
+
+        case 'run_auto_invites':
+            $r = wa_cloud_auto_invites_run(true);
+            $back($r['ok'] ? 'success' : 'error', $r['message'], '#grupos');
+            break;
+
         case 'send_test':
             $inst = trim((string)($_POST['instance'] ?? ''));
             $to = (string)preg_replace('/\D+/', '', (string)($_POST['to'] ?? ''));
@@ -160,10 +177,12 @@ try {
             if (!isset(WA_PROVIDERS[$p])) {
                 $back('error', 'Integração desconhecida.');
             }
-            wa_setting_save('whatsapp.provider', $p);
+            // scope=groups: só os grupos passam a usar esta integração
+            $scopeKey = (string)($_POST['scope'] ?? '') === 'groups' ? 'whatsapp.provider_groups' : 'whatsapp.provider';
+            wa_setting_save($scopeKey, $p);
             wa_provider_reset_cache();
-            audit_log('update', 'admin_settings', 'whatsapp.provider', null, ['provider' => $p]);
-            $back('success', 'Integração do WhatsApp agora: ' . wa_provider_label($p) . '.');
+            audit_log('update', 'admin_settings', $scopeKey, null, ['provider' => $p]);
+            $back('success', ($scopeKey === 'whatsapp.provider_groups' ? 'Integração dos grupos agora: ' : 'Integração das conversas agora: ') . wa_provider_label($p) . '.');
             break;
     }
 } catch (Throwable $e) {
