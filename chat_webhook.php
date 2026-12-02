@@ -92,6 +92,11 @@ try {
     if (random_int(1, 500) === 1) {
         wa_inbox_cleanup();
     }
+    // Mídia que não chegou: nova tentativa de vez em quando (1 por vez; cobre a
+    // hospedagem sem o cron da fila). O cron cron/chat_webhook_inbox.php faz o resto.
+    if (random_int(1, 10) === 1) {
+        chat_media_retry_pending(1, 15);
+    }
 } catch (Throwable $e) {
     error_log('[WEBHOOK] fila (pendentes): ' . $e->getMessage());
 }

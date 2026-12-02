@@ -22,6 +22,18 @@ declare(strict_types=1);
  *   - zoho_billing.test_mode      '1' = modo teste ativo; '0' = produção.
  *   - zoho_billing.test_phone     Telefone (com DDD) usado quando em modo teste.
  *   - zoho_billing.template       Template da mensagem com placeholders {..}.
+ *
+ * Proteção do número (envio em rajada derruba o WhatsApp). Nenhuma mensagem é
+ * descartada: o que não pode sair agora espera na fila e sai depois.
+ *   - zoho_billing.min_interval_seconds  Intervalo mínimo entre duas mensagens
+ *                                        (padrão 90 s, mínimo 30 s) + até 50% a mais, sorteado.
+ *   - zoho_billing.send_hour_start/end   Horário permitido (padrão 8 h às 20 h).
+ *                                        Fora dele, a mensagem espera o próximo horário.
+ *   - zoho_billing.daily_limit           Máximo de mensagens por dia (padrão 100);
+ *                                        o excedente sai no dia seguinte.
+ *   - zoho_billing.paused                '1' = envios pausados (tudo espera na fila).
+ *   - O worker manda no máximo 1 mensagem do Zoho por rodada. Número do
+ *     financeiro desconectado: a mensagem espera (não gasta tentativa).
  */
 
 /**
@@ -380,17 +392,14 @@ function zoho_billing_enqueue(array $payload, bool $forceTest = false): array
         ];
     }
 
-    // Espaçar os envios para não estourar rate limits da Evolution quando
-    // muitos webhooks chegam juntos: cada job novo roda alguns segundos após
-    // o anterior enfileirado nos últimos instantes.
-    $nextRunAt = zoho_billing_next_slot();
-
+    // O espaçamento, o horário permitido e o limite diário são aplicados na
+    // hora do envio pelo worker (zoho_billing_gate): aqui só entra na fila.
     $jobId = integration_job_enqueue('evolution', 'zoho_billing_notify', [
         'phone' => $phone,
         'message' => $prep['message_text'],
         'test_mode' => $testMode,
         'professional_name' => $prep['fields']['professional_name'] ?? '',
-    ], $nextRunAt);
+    ], null);
 
     return [
         'queued' => true,
@@ -417,18 +426,19 @@ function zoho_billing_is_duplicate(string $phone, string $message): bool
     }
 
     try {
-        $since = (new DateTime('now'))->modify("-{$windowSeconds} seconds")->format('Y-m-d H:i:s');
+        // Janela calculada no relógio do banco (created_at é gravado por ele; o fuso
+        // do banco pode ser diferente do PHP)
         $stmt = db()->prepare(
             "SELECT COUNT(*) AS c FROM integration_jobs
              WHERE provider = 'evolution' AND action = 'zoho_billing_notify'
-               AND created_at >= :since
+               AND created_at >= (NOW() - INTERVAL :win SECOND)
                AND status IN ('pending','running','success')
                AND payload LIKE :needle"
         );
         // Casa pelo par phone+message no JSON do payload.
         $needle = '%' . str_replace(['%', '_'], ['\%', '\_'], json_encode($phone, JSON_UNESCAPED_UNICODE)) . '%';
         // Refinamos comparando a mensagem também, via segundo LIKE em memória.
-        $stmt->execute(['since' => $since, 'needle' => $needle]);
+        $stmt->execute(['win' => $windowSeconds, 'needle' => $needle]);
         $rows = (int)($stmt->fetch()['c'] ?? 0);
         if ($rows === 0) {
             return false;
@@ -439,11 +449,11 @@ function zoho_billing_is_duplicate(string $phone, string $message): bool
         $stmt2 = db()->prepare(
             "SELECT payload FROM integration_jobs
              WHERE provider = 'evolution' AND action = 'zoho_billing_notify'
-               AND created_at >= :since
+               AND created_at >= (NOW() - INTERVAL :win SECOND)
                AND status IN ('pending','running','success')
              ORDER BY id DESC LIMIT 50"
         );
-        $stmt2->execute(['since' => $since]);
+        $stmt2->execute(['win' => $windowSeconds]);
         foreach ($stmt2->fetchAll() as $r) {
             $p = json_decode((string)($r['payload'] ?? ''), true);
             if (is_array($p)
@@ -459,40 +469,180 @@ function zoho_billing_is_duplicate(string $phone, string $message): bool
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Proteção do número: intervalo, horário permitido, limite diário e pausa
+// ---------------------------------------------------------------------------
+
+/** Intervalo mínimo, sem contar a variação sorteada. */
+const ZOHO_BILLING_MIN_INTERVAL_FLOOR = 30;
+
 /**
- * Calcula o próximo horário de execução para espaçar os envios, olhando os
- * jobs zoho_billing_notify já pendentes. Espaça em passos configuráveis
- * (setting zoho_billing.send_interval_ms, padrão 1200ms).
+ * Regras de envio em vigor.
+ * @return array{interval:int, hour_start:int, hour_end:int, daily_limit:int, paused:bool}
  */
-function zoho_billing_next_slot(): ?string
+function zoho_billing_send_rules(): array
 {
-    $intervalMs = (int)admin_setting_get('zoho_billing.send_interval_ms', '1200');
-    if ($intervalMs <= 0) {
-        return null; // sem espaçamento
+    $interval = (int)admin_setting_get('zoho_billing.min_interval_seconds', '90');
+    $start = (int)admin_setting_get('zoho_billing.send_hour_start', '8');
+    $end = (int)admin_setting_get('zoho_billing.send_hour_end', '20');
+    $daily = (int)admin_setting_get('zoho_billing.daily_limit', '100');
+    $start = max(0, min(23, $start));
+    $end = max(1, min(24, $end));
+    if ($end <= $start) {
+        [$start, $end] = [8, 20];
     }
+    return [
+        'interval' => max(ZOHO_BILLING_MIN_INTERVAL_FLOOR, min(3600, $interval > 0 ? $interval : 90)),
+        'hour_start' => $start,
+        'hour_end' => $end,
+        'daily_limit' => max(1, min(2000, $daily > 0 ? $daily : 100)),
+        'paused' => admin_setting_get('zoho_billing.paused', '0') === '1',
+    ];
+}
 
+/** Grava um valor interno do Zoho (sem usuário: roda no cron). */
+function zoho_billing_setting_put(string $key, string $value): void
+{
     try {
-        $stmt = db()->prepare(
-            "SELECT COUNT(*) AS c FROM integration_jobs
-             WHERE provider = 'evolution' AND action = 'zoho_billing_notify'
-               AND status IN ('pending','error','running')"
-        );
-        $stmt->execute();
-        $pending = (int)($stmt->fetch()['c'] ?? 0);
+        db()->prepare('INSERT INTO admin_settings (setting_key, setting_value, updated_by_user_id) VALUES (:k, :v, NULL)
+                       ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)')
+            ->execute(['k' => $key, 'v' => $value]);
     } catch (Throwable $e) {
-        $pending = 0;
+        error_log('[ZOHO_BILLING] gravar ' . $key . ': ' . $e->getMessage());
     }
+}
 
-    // Se não há fila, roda imediatamente (null); senão empilha por posição.
-    if ($pending <= 0) {
-        return null;
+/** Mensagens do Zoho enviadas hoje (horário do sistema). */
+function zoho_billing_sent_today(): int
+{
+    try {
+        $st = db()->prepare("SELECT COUNT(*) FROM integration_jobs
+                             WHERE action = 'zoho_billing_notify' AND status = 'success' AND last_run_at >= :d");
+        $st->execute(['d' => date('Y-m-d 00:00:00')]);
+        return (int)$st->fetchColumn();
+    } catch (Throwable $e) {
+        return 0;
     }
+}
 
-    $offsetSeconds = (int)ceil(($pending * $intervalMs) / 1000);
-    if ($offsetSeconds <= 0) {
-        return null;
+/** Início do próximo horário permitido (hoje, se ainda não começou; senão amanhã). */
+function zoho_billing_next_window_start(array $rules, int $now): int
+{
+    $todayStart = (int)strtotime(date('Y-m-d', $now) . sprintf(' %02d:00:00', $rules['hour_start']));
+    return $now < $todayStart ? $todayStart : (int)strtotime('+1 day', $todayStart);
+}
+
+/**
+ * Pode enviar uma mensagem do Zoho agora?
+ * Quando não pode, devolve quando tentar de novo e o motivo (a mensagem espera na fila).
+ *
+ * @return array{ok:bool, next:int, reason:string}
+ */
+function zoho_billing_gate(?int $now = null): array
+{
+    $now = $now ?? time();
+    $rules = zoho_billing_send_rules();
+    if ($rules['paused']) {
+        return ['ok' => false, 'next' => $now + 300, 'reason' => 'envios pausados em Configurações → Zoho Faturamento'];
     }
-    return (new DateTime('now'))->modify("+{$offsetSeconds} seconds")->format('Y-m-d H:i:s');
+    $hour = (int)date('G', $now);
+    if ($hour < $rules['hour_start'] || $hour >= $rules['hour_end']) {
+        // Espalha a volta: cada mensagem ainda passa pelo intervalo mínimo
+        return ['ok' => false, 'next' => zoho_billing_next_window_start($rules, $now) + random_int(0, 120),
+            'reason' => sprintf('fora do horário permitido (%02d h às %02d h)', $rules['hour_start'], $rules['hour_end'])];
+    }
+    if (zoho_billing_sent_today() >= $rules['daily_limit']) {
+        $tomorrow = (int)strtotime(date('Y-m-d', $now) . sprintf(' %02d:00:00', $rules['hour_start'])) + 86400;
+        return ['ok' => false, 'next' => $tomorrow + random_int(0, 120), 'reason' => 'limite de ' . $rules['daily_limit'] . ' mensagens por dia atingido'];
+    }
+    $nextAllowed = (int)admin_setting_get('zoho_billing.next_allowed_at', '0');
+    if ($nextAllowed > $now) {
+        return ['ok' => false, 'next' => $nextAllowed, 'reason' => 'intervalo entre mensagens'];
+    }
+    return ['ok' => true, 'next' => $now, 'reason' => ''];
+}
+
+/** Depois de cada envio (ou tentativa): próxima mensagem só depois do intervalo + variação sorteada. */
+function zoho_billing_mark_sent(?int $now = null): int
+{
+    $now = $now ?? time();
+    $rules = zoho_billing_send_rules();
+    $next = $now + $rules['interval'] + random_int(0, (int)floor($rules['interval'] / 2));
+    zoho_billing_setting_put('zoho_billing.next_allowed_at', (string)$next);
+    return $next;
+}
+
+/**
+ * Envio pelo worker (cron/integration_jobs_run.php), com as proteções.
+ * Nunca descarta: quando não pode enviar agora, devolve 'wait' com o horário.
+ *
+ * @return array{status:string, next:int, reason:string}  status: sent | wait
+ * @throws RuntimeException erro de envio (o worker tenta de novo / marca falha)
+ */
+function zoho_billing_worker_send(string $phone, string $message): array
+{
+    // Um envio do Zoho por vez no sistema todo (cron e acionamentos simultâneos)
+    $locked = false;
+    try {
+        $locked = (int)db()->query("SELECT GET_LOCK('ml_zoho_billing_send', 0)")->fetchColumn() === 1;
+    } catch (Throwable $e) {}
+    if (!$locked) {
+        return ['status' => 'wait', 'next' => time() + 60, 'reason' => 'outro envio do Zoho em andamento'];
+    }
+    try {
+        $gate = zoho_billing_gate();
+        if (!$gate['ok']) {
+            return ['status' => 'wait', 'next' => $gate['next'], 'reason' => $gate['reason']];
+        }
+        $financeiro = zoho_billing_financeiro_instance();
+        if ($financeiro === null) {
+            // Configuração errada: espera (não perde a mensagem) e aparece na tela do Zoho
+            return ['status' => 'wait', 'next' => time() + 600, 'reason' => 'instância do financeiro não encontrada (Configurações → Zoho Faturamento)'];
+        }
+        if (!zoho_billing_instance_is_connected($financeiro['instance_name'])) {
+            zoho_billing_notify_disconnected($financeiro);
+            return ['status' => 'wait', 'next' => time() + 600, 'reason' => 'WhatsApp do financeiro desconectado: envia quando reconectar'];
+        }
+        try {
+            zoho_billing_send($phone, $message);
+        } finally {
+            // Falha também conta: a tentativa já foi ao WhatsApp
+            zoho_billing_mark_sent();
+        }
+        return ['status' => 'sent', 'next' => time(), 'reason' => ''];
+    } finally {
+        try { db()->query("SELECT RELEASE_LOCK('ml_zoho_billing_send')"); } catch (Throwable $e) {}
+    }
+}
+
+/**
+ * Situação da fila do Zoho para a tela (próximo envio, quantos esperando etc.).
+ * @return array{waiting:int, failed:int, sent_today:int, next_allowed:int, rules:array, gate:array}
+ */
+function zoho_billing_queue_summary(): array
+{
+    $out = ['waiting' => 0, 'failed' => 0, 'sent_today' => zoho_billing_sent_today(), 'next_allowed' => (int)admin_setting_get('zoho_billing.next_allowed_at', '0'),
+        'rules' => zoho_billing_send_rules(), 'gate' => zoho_billing_gate()];
+    try {
+        $out['waiting'] = (int)db()->query("SELECT COUNT(*) FROM integration_jobs WHERE action = 'zoho_billing_notify' AND status IN ('pending','error','running')")->fetchColumn();
+        $out['failed'] = (int)db()->query("SELECT COUNT(*) FROM integration_jobs WHERE action = 'zoho_billing_notify' AND status = 'dead'")->fetchColumn();
+    } catch (Throwable $e) {}
+    return $out;
+}
+
+/** Volta para a fila as mensagens do Zoho que desistiram (saem respeitando as regras). */
+function zoho_billing_requeue_failed(): int
+{
+    try {
+        $st = db()->prepare("UPDATE integration_jobs
+                             SET status = 'pending', attempts = 0, next_run_at = NULL, last_error = 'Reenviada pela tela do Zoho (respeita intervalo e horário)'
+                             WHERE action = 'zoho_billing_notify' AND status = 'dead'");
+        $st->execute();
+        return $st->rowCount();
+    } catch (Throwable $e) {
+        error_log('[ZOHO_BILLING] reenviar: ' . $e->getMessage());
+        return 0;
+    }
 }
 
 /**
@@ -750,6 +900,7 @@ function zoho_billing_process(array $payload, bool $forceTest = false): array
 
     try {
         $res = zoho_billing_send($phone, $messageText);
+        zoho_billing_mark_sent(); // o teste também sai pelo número: mantém o intervalo
     } catch (Throwable $e) {
         return [
             'success' => false,

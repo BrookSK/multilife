@@ -1102,6 +1102,11 @@ function appendMessageToDOM(msg) {
     html += '</a>';
   } else if (messageType === 'sticker' && mediaUrl) {
     html += '<div style="margin-bottom:4px"><img src="' + escapeHtml(mediaUrl) + '" alt="Sticker" style="max-width:150px;max-height:150px">' + downloadBtn + '</div>';
+  } else if (['image', 'video', 'audio', 'document', 'sticker'].indexOf(messageType) >= 0 && !mediaUrl && msg.id) {
+    html += chatMediaMissingHtml(msg.id, messageType);
+    if (text && ['[Imagem]', '[Vídeo]', '[Áudio]', '[Documento]', '[Sticker]'].indexOf(text) < 0) {
+      html += '<div class="whatsapp-message-text">' + chatFormatWa(text) + '</div>';
+    }
   } else {
     html += '<div class="whatsapp-message-text">' + chatFormatWa(text) + '</div>';
   }
@@ -1167,6 +1172,61 @@ function chatMediaDownloadLink(messageId) {
   if (!messageId) return '';
   return '<a class="wa-download" href="/chat_media_download.php?id=' + encodeURIComponent(messageId) + '" title="Baixar arquivo no computador">'
     + '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Baixar</a>';
+}
+
+// Mídia que não chegou do WhatsApp: aviso + "Baixar de novo"
+function chatMediaMissingHtml(messageId, type) {
+  const labels = { image: 'Imagem', video: 'Vídeo', audio: 'Áudio', document: 'Documento', sticker: 'Figurinha' };
+  return '<div class="wa-media-missing" data-msg-id="' + escapeHtml(String(messageId)) + '" data-type="' + escapeHtml(type) + '">'
+    + '<div class="wa-media-missing-title">' + escapeHtml(labels[type] || 'Arquivo') + ' — o arquivo não chegou do WhatsApp</div>'
+    + '<button type="button" class="wa-media-retry" onclick="chatMediaRetry(' + Number(messageId) + ', this)">Baixar de novo</button>'
+    + '</div>';
+}
+
+// Pede ao servidor para buscar o arquivo de novo na Evolution e mostra no lugar do aviso
+function chatMediaRetry(messageId, btn) {
+  const box = btn ? btn.closest('.wa-media-missing') : null;
+  if (btn) { btn.disabled = true; btn.textContent = 'Baixando...'; }
+  const fd = new FormData();
+  fd.append('id', String(messageId));
+  fetch('/chat_media_retry_post.php', { method: 'POST', body: fd, credentials: 'same-origin' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || !d.ok || !d.url) {
+        if (btn) { btn.disabled = false; btn.textContent = 'Tentar de novo'; }
+        if (box) {
+          let err = box.querySelector('.wa-media-missing-err');
+          if (!err) { err = document.createElement('div'); err.className = 'wa-media-missing-err'; box.appendChild(err); }
+          err.textContent = (d && d.error) ? d.error : 'Não foi possível baixar o arquivo agora.';
+        }
+        return;
+      }
+      if (!box) { return; }
+      const url = escapeHtml(d.url);
+      const type = d.type || box.getAttribute('data-type') || 'document';
+      let html = '';
+      if (type === 'image' || type === 'sticker') {
+        html = '<img src="' + url + '" alt="Imagem" style="max-width:100%;max-height:300px;border-radius:8px;cursor:pointer;object-fit:contain" onclick="window.open(this.src)">';
+      } else if (type === 'video') {
+        html = '<video controls style="max-width:100%;border-radius:8px"><source src="' + url + '" type="' + escapeHtml(d.mime || 'video/mp4') + '"></video>';
+      } else if (type === 'audio') {
+        html = '<audio controls preload="metadata" style="max-width:100%;height:40px"><source src="' + url + '" type="' + escapeHtml(d.mime || 'audio/ogg') + '"></audio>';
+      } else {
+        html = '<a href="/chat_media_download.php?id=' + encodeURIComponent(messageId) + '" download style="font-weight:600;color:#00a884">Abrir documento</a>';
+      }
+      const wrap = document.createElement('div');
+      wrap.style.marginBottom = '8px';
+      wrap.innerHTML = html + chatMediaDownloadLink(messageId);
+      box.parentNode.replaceChild(wrap, box);
+    })
+    .catch(function () {
+      if (btn) { btn.disabled = false; btn.textContent = 'Tentar de novo'; }
+      if (box) {
+        let err = box.querySelector('.wa-media-missing-err');
+        if (!err) { err = document.createElement('div'); err.className = 'wa-media-missing-err'; box.appendChild(err); }
+        err.textContent = 'Não foi possível baixar o arquivo agora. Tente de novo em alguns minutos.';
+      }
+    });
 }
 
 // ASSINATURA: quando ativa, a mensagem sai com o nome do atendente em negrito

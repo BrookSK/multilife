@@ -21,6 +21,22 @@ if (!$j) {
     exit;
 }
 
+// Aviso do Zoho: esta tela não envia de verdade (execução simulada abaixo) e marcaria
+// como "enviado" sem enviar. Volta para a fila, que envia respeitando o intervalo,
+// o horário permitido e o limite diário (app/zoho_billing.php).
+if ((string)$j['action'] === 'zoho_billing_notify') {
+    if ((string)$j['status'] === 'success') {
+        flash_set('error', 'Este aviso do Zoho já foi enviado.');
+    } else {
+        $db->prepare("UPDATE integration_jobs SET status = 'pending', attempts = 0, next_run_at = NULL,
+                          last_error = 'Colocado na fila pela tela (respeita intervalo e horário)'
+                      WHERE id = :id AND status <> 'success'")->execute(['id' => $id]);
+        flash_set('success', 'Aviso colocado na fila: sai pelo WhatsApp do financeiro respeitando o intervalo entre mensagens e o horário permitido.');
+    }
+    header('Location: /integration_jobs_view.php?id=' . $id);
+    exit;
+}
+
 $attempts = (int)$j['attempts'];
 $max = (int)$j['max_attempts'];
 if ($attempts >= $max) {

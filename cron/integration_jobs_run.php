@@ -47,18 +47,38 @@ if ($onlyJobId > 0) {
     );
     $stmt->execute(['jid' => $onlyJobId]);
 } else {
+    // Avisos do Zoho ficam de fora aqui: no máximo 1 por rodada (abaixo), para
+    // nunca sair em rajada e nunca ocupar a vez dos outros jobs (captação etc.).
     $stmt = $db->prepare(
         "SELECT *
          FROM integration_jobs
          WHERE status IN ('pending','error')
            AND (next_run_at IS NULL OR next_run_at <= :now)
            AND attempts < max_attempts
+           AND action <> 'zoho_billing_notify'
          ORDER BY COALESCE(next_run_at, created_at) ASC, id ASC
          LIMIT $limit"
     );
     $stmt->execute(['now' => $now]);
 }
 $jobs = $stmt->fetchAll();
+if ($onlyJobId <= 0) {
+    // O aviso do Zoho mais antigo que já pode tentar (ordem de chegada)
+    try {
+        $stZoho = $db->prepare(
+            "SELECT * FROM integration_jobs
+             WHERE action = 'zoho_billing_notify' AND status IN ('pending','error')
+               AND (next_run_at IS NULL OR next_run_at <= :now)
+               AND attempts < max_attempts
+             ORDER BY id ASC LIMIT 1"
+        );
+        $stZoho->execute(['now' => $now]);
+        $zohoJob = $stZoho->fetch();
+        if ($zohoJob) {
+            $jobs[] = $zohoJob;
+        }
+    } catch (Throwable $e) { /* segue com os demais jobs */ }
+}
 
 // "Reserva" atômica de cada job: o cron normal e o acionamento imediato podem
 // rodar ao mesmo tempo; só quem conseguir mudar o status para 'running' processa.
@@ -1071,7 +1091,21 @@ foreach ($jobs as $j) {
                 throw new RuntimeException('phone/message ausentes no payload.');
             }
 
-            zoho_billing_send($phone, $message);
+            // Proteção do número (intervalo, horário, limite diário, pausa, WhatsApp
+            // desconectado): quando não pode sair agora, volta para a fila com o
+            // horário da próxima tentativa, SEM gastar tentativa e sem descartar.
+            $zr = zoho_billing_worker_send($phone, $message);
+            if ($zr['status'] === 'wait') {
+                $updRun->execute([
+                    'status' => 'pending',
+                    'attempts' => $attempts,
+                    'last_error' => mb_strimwidth('Aguardando: ' . $zr['reason'], 0, 255, ''),
+                    'next_run_at' => date('Y-m-d H:i:s', $zr['next']),
+                    'last_run_at' => $runAt,
+                    'id' => $id,
+                ]);
+                continue;
+            }
 
             $updRun->execute([
                 'status' => 'success',

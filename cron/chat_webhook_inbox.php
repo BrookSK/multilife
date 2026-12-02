@@ -23,8 +23,16 @@ ignore_user_abort(true);
 $r = wa_inbox_process_pending(200, 50);
 $cleaned = wa_inbox_cleanup();
 $stats = wa_inbox_stats();
+// Mídia que não chegou junto com a mensagem: tenta baixar de novo (app/chat_media_retry.php)
+$mediaRetry = ['tried' => 0, 'fixed' => 0];
+try {
+    $mediaRetry = chat_media_retry_pending(15, 40);
+} catch (Throwable $e) {
+    error_log('[CRON] mídia: ' . $e->getMessage());
+}
 
 echo 'Fila do webhook: ' . $r['processed'] . ' processado(s), ' . $r['failed'] . ' não concluído(s), '
     . $cleaned . ' removido(s) na limpeza. Últimas 24h: '
     . $stats['pending'] . ' pendente(s), ' . $stats['processing'] . ' em processamento, '
-    . $stats['done'] . ' concluído(s), ' . $stats['failed'] . " com falha.\n";
+    . $stats['done'] . ' concluído(s), ' . $stats['failed'] . " com falha.\n"
+    . 'Mídia sem arquivo: ' . $mediaRetry['tried'] . ' tentativa(s), ' . $mediaRetry['fixed'] . " recuperada(s).\n";
