@@ -20,3 +20,7 @@ storage/
 
 # Escrito sozinho pelo sistema (banco e chave do serviço WhatsApp): nunca vai para o git
 ml-baileys-service/runtime-config.php
+
+# Guias locais de integração: o do GOWA tem a senha do Basic Auth (nunca no git)
+multilife-baileys-integracao.md
+docs/multilife-gowa-integracao.md
