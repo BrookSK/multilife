@@ -2137,6 +2137,12 @@ echo '.whatsapp-message-text .wa-quote{display:inline-block;border-left:3px soli
 echo '.whatsapp-message-text .wa-mention{color:#027eb5;font-weight:500}';
 echo '.wa-download{display:inline-flex;align-items:center;gap:4px;margin-top:6px;padding:4px 10px;font-size:12px;font-weight:600;color:#00a884;background:rgba(0,168,132,.08);border:1px solid rgba(0,168,132,.25);border-radius:14px;text-decoration:none}';
 echo '.wa-download:hover{background:rgba(0,168,132,.16)}';
+// Mídia que não chegou do WhatsApp (chat_media_retry_post.php)
+echo '.wa-media-missing{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:10px 12px;margin-bottom:6px;border:1px dashed #d1d7db;border-radius:10px;background:rgba(0,0,0,.03);max-width:280px}';
+echo '.wa-media-missing-title{font-size:13px;color:#54656f;line-height:1.4}';
+echo '.wa-media-retry{font-size:12px;font-weight:600;padding:5px 12px;border-radius:14px;border:1px solid rgba(0,168,132,.35);background:rgba(0,168,132,.08);color:#00a884;cursor:pointer}';
+echo '.wa-media-retry:disabled{opacity:.6;cursor:wait}';
+echo '.wa-media-missing-err{font-size:12px;color:#b42318;line-height:1.4}';
 echo '.wa-signature-btn{font-size:12px;font-weight:600;padding:4px 10px;border-radius:14px;border:1px solid #d1d7db;background:#fff;color:#667781;cursor:pointer;white-space:nowrap;align-self:center}';
 echo '.wa-signature-btn.on{border-color:#00a884;background:#e7f8f4;color:#00a884}';
 echo '.whatsapp-message-time{font-size:11px;color:#667781;margin-top:4px;text-align:right}';
@@ -3192,6 +3198,17 @@ if (empty($selectedChat)) {
                 echo '<img src="' . h($mediaUrl) . '" alt="Sticker" style="max-width:150px;max-height:150px" onerror="this.alt=\'[Sticker]\';this.style.display=\'none\'">';
                 echo chat_media_download_link((int)($msg['id'] ?? 0));
                 echo '</div>';
+            } elseif (in_array($messageType, ['image', 'video', 'audio', 'document', 'sticker'], true) && empty($mediaUrl) && !empty($msg['id'])) {
+                // Arquivo não chegou da Evolution: o sistema tenta de novo sozinho; aqui dá para pedir na hora
+                $missLabel = ['image' => 'Imagem', 'video' => 'Vídeo', 'audio' => 'Áudio', 'document' => 'Documento', 'sticker' => 'Figurinha'][$messageType];
+                echo '<div class="wa-media-missing" data-msg-id="' . (int)$msg['id'] . '" data-type="' . h($messageType) . '">';
+                echo '<div class="wa-media-missing-title">' . h($missLabel) . ' — o arquivo não chegou do WhatsApp</div>';
+                echo '<button type="button" class="wa-media-retry" onclick="chatMediaRetry(' . (int)$msg['id'] . ', this)">Baixar de novo</button>';
+                echo '</div>';
+                $missCaption = trim((string)$messageText);
+                if ($missCaption !== '' && !in_array($missCaption, ['[Imagem]', '[Vídeo]', '[Áudio]', '[Documento]', '[Sticker]'], true)) {
+                    echo '<div class="whatsapp-message-text">' . chat_wa_format($missCaption) . '</div>';
+                }
             } elseif ($messageType === 'contact' || strpos((string)$messageText, '[Contato indicado]') === 0) {
                 // Card de CONTATO (estilo WhatsApp) — usado nas indicações de profissionais.
                 // O texto vem como "[Contato indicado] Nome — telefone | Nome2 — telefone2".

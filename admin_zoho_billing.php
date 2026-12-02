@@ -10,7 +10,8 @@ rbac_require_permission('admin.settings.manage');
 $webhookToken = (string)admin_setting_get('zoho_billing.webhook_token', '');
 $testMode = admin_setting_get('zoho_billing.test_mode', '0') === '1';
 $testPhone = (string)admin_setting_get('zoho_billing.test_phone', '');
-$sendIntervalMs = (int)admin_setting_get('zoho_billing.send_interval_ms', '1200');
+$sendRules = zoho_billing_send_rules();
+$queue = zoho_billing_queue_summary();
 $preferredInstance = (string)admin_setting_get('zoho_billing.preferred_instance', 'financeiro');
 $template = zoho_billing_get_template();
 
@@ -29,7 +30,29 @@ $previewMessage = zoho_billing_build_message($sample, $template);
 
 view_header('Zoho Faturamento → WhatsApp');
 
+echo '<style>
+.zbGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.zbStats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.zbStat{border:1px solid hsl(var(--border));border-radius:10px;padding:10px 12px;min-width:0}
+.zbStat b{display:block;font-size:18px}
+.zbStat span{font-size:12px;color:hsl(var(--muted-foreground));line-height:1.4}
+.zbList{margin-top:14px;font-size:13px}
+.zbItem{display:grid;grid-template-columns:110px minmax(0,1fr) minmax(0,1.3fr);gap:10px;padding:9px 4px;border-bottom:1px solid hsl(var(--border));overflow-wrap:anywhere}
+.zbItem > div{min-width:0}
+.zbHead{font-weight:700;font-size:12px;color:hsl(var(--muted-foreground))}
+.zbLbl{display:none}
+.zbTag{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px}
+.zbOk{background:#dcfce7;color:#166534}.zbBad{background:#fee2e2;color:#991b1b}.zbWait{background:#fef9c3;color:#854d0e}
+.zbErr{font-size:12px;color:#991b1b;margin-top:3px;line-height:1.4}
+.zbMuted{font-size:12px;color:hsl(var(--muted-foreground))}
+@media (max-width:600px){.zbItem{grid-template-columns:1fr;gap:3px}.zbHead{display:none}.zbLbl{display:inline;color:hsl(var(--muted-foreground))}.zbWhen{font-size:12px}}
+</style>';
+
 echo '<div class="grid">';
+
+if ($sendRules['paused']) {
+    echo '<section class="card col12" style="background:#fffbeb;border-color:#fcd34d"><div style="color:#92400e;font-size:14px;line-height:1.6"><strong>Envios do Zoho pausados.</strong> Os formulários continuam chegando e esperam na fila (' . (int)$queue['waiting'] . ' agora). <a href="#envios">Retomar</a></div></section>';
+}
 
 // Cabeçalho
 echo '<section class="card col12">';
@@ -49,7 +72,7 @@ echo '<section class="card col12">';
 echo '<div class="formSectionTitle" style="font-weight:700;margin-bottom:10px">URL do Webhook</div>';
 echo '<div style="color:hsl(var(--muted-foreground));font-size:14px;margin-bottom:10px">Configure esta URL no Zoho Forms (Integrações → Webhooks) usando o método <strong>POST</strong>.</div>';
 echo '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
-echo '<input type="text" readonly value="' . h($webhookUrl) . '" id="zohoWebhookUrl" style="flex:1;min-width:280px;font-family:monospace">';
+echo '<input type="text" readonly value="' . h($webhookUrl) . '" id="zohoWebhookUrl" style="flex:1 1 220px;min-width:0;width:100%;font-family:monospace">';
 echo '<button type="button" class="btn" onclick="zohoCopyUrl()">Copiar</button>';
 echo '</div>';
 if ($webhookToken !== '') {
@@ -81,11 +104,32 @@ echo '<input type="text" name="test_phone" value="' . h($testPhone) . '" placeho
 echo '<span class="helpText">Usado quando o modo teste está ativo, ou ao clicar em "Testar webhook". Aceita formatos com ou sem DDI (o 55 é adicionado automaticamente).</span>';
 echo '</label>';
 
-// Intervalo entre envios (proteção contra rajada)
-echo '<label>Intervalo entre envios (ms)';
-echo '<input type="number" name="send_interval_ms" value="' . h((string)$sendIntervalMs) . '" min="0" step="100" placeholder="1200">';
-echo '<span class="helpText">Espaçamento aplicado quando vários formulários chegam ao mesmo tempo, para não sobrecarregar o WhatsApp. Padrão: 1200ms. Use 0 para enviar sem espaçamento.</span>';
+// Proteção do número (envio em rajada derruba o WhatsApp). Nada é descartado:
+// o que não pode sair agora espera na fila.
+echo '<div class="formSectionTitle" style="font-weight:700;margin-top:6px">Proteção do número contra bloqueio</div>';
+echo '<div style="color:hsl(var(--muted-foreground));font-size:13px;line-height:1.6;margin-top:-8px">Muitas mensagens automáticas seguidas fazem o WhatsApp bloquear o número. Todos os formulários continuam chegando e entram na fila; as mensagens saem uma por vez, só no horário permitido. Nenhuma é descartada.</div>';
+echo '<div class="zbGrid">';
+echo '<label>Intervalo mínimo entre mensagens (segundos)';
+echo '<input type="number" name="min_interval_seconds" value="' . (int)$sendRules['interval'] . '" min="' . ZOHO_BILLING_MIN_INTERVAL_FLOOR . '" max="3600" step="10">';
+echo '<span class="helpText">Padrão 90. Mínimo ' . ZOHO_BILLING_MIN_INTERVAL_FLOOR . '. O sistema sorteia até 50% a mais em cada envio, para não parecer robô.</span>';
 echo '</label>';
+echo '<label>Máximo de mensagens por dia';
+echo '<input type="number" name="daily_limit" value="' . (int)$sendRules['daily_limit'] . '" min="1" max="2000">';
+echo '<span class="helpText">Passou disso, o restante sai no dia seguinte.</span>';
+echo '</label>';
+echo '<label>Enviar a partir de (hora)';
+echo '<select name="send_hour_start">';
+for ($hh = 0; $hh <= 23; $hh++) {
+    echo '<option value="' . $hh . '"' . ($hh === $sendRules['hour_start'] ? ' selected' : '') . '>' . sprintf('%02d:00', $hh) . '</option>';
+}
+echo '</select></label>';
+echo '<label>Enviar até (hora)';
+echo '<select name="send_hour_end">';
+for ($hh = 1; $hh <= 24; $hh++) {
+    echo '<option value="' . $hh . '"' . ($hh === $sendRules['hour_end'] ? ' selected' : '') . '>' . ($hh === 24 ? '24:00 (meia-noite)' : sprintf('%02d:00', $hh)) . '</option>';
+}
+echo '</select><span class="helpText">Formulário que chega fora desse horário espera e sai no começo do próximo horário, um por vez.</span></label>';
+echo '</div>';
 
 // Instância preferida
 // Lista das instâncias ativas (escolha direta, sem depender de digitar o termo certo).
@@ -153,6 +197,100 @@ if ($financeiro === null) {
     if (!$connected) {
         echo '<div style="margin-top:10px;padding:12px;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;color:#92400e;font-size:13px">A instância está desconectada. Reconecte pela aba <strong>WhatsApp Conexão → Instâncias</strong> ou peça ao usuário vinculado para reconectar em <strong>Meu WhatsApp</strong>.</div>';
     }
+}
+echo '</section>';
+
+// ---------------------------------------------------------------------------
+// Envios: situação da fila e mensagens das últimas 48 h
+// ---------------------------------------------------------------------------
+$zbRows = [];
+$zbDbOffset = 0;
+try {
+    // created_at é gravado pelo relógio do banco; os horários de envio, pelo do sistema
+    $dbNowTs = strtotime((string)db()->query('SELECT NOW()')->fetchColumn());
+    if ($dbNowTs !== false) {
+        $zbDbOffset = (int)(round(($dbNowTs - time()) / 900) * 900);
+    }
+    $zbRows = db()->query("SELECT id, status, attempts, payload, last_error, next_run_at, last_run_at, created_at
+                           FROM integration_jobs
+                           WHERE action = 'zoho_billing_notify'
+                             AND (created_at >= (NOW() - INTERVAL 2 DAY) OR status IN ('pending','error','running','dead'))
+                           ORDER BY id DESC LIMIT 300")->fetchAll(PDO::FETCH_ASSOC);
+} catch (Throwable $e) {
+    $zbRows = [];
+}
+$zbFmt = static function (?string $dt, int $shift = 0): string {
+    $ts = $dt ? strtotime($dt) : false;
+    return $ts ? date('d/m H:i', $ts - $shift) : '—';
+};
+$zbGate = $queue['gate'];
+// Horário em que a mensagem pendente pode sair: o da fila ou, se a regra de envio
+// estiver segurando (fora do horário, limite do dia, pausa), o liberado pela regra.
+$zbWhenOut = static function (?string $nextRunAt) use ($zbGate, $sendRules): array {
+    $ts = $nextRunAt ? strtotime($nextRunAt) : false;
+    $ts = $ts ?: 0;
+    if (!empty($sendRules['paused'])) {
+        return ['', 'envios pausados'];
+    }
+    if (!$zbGate['ok'] && (int)$zbGate['next'] > $ts) {
+        return [date('d/m H:i', (int)$zbGate['next']), (string)$zbGate['reason']];
+    }
+    return [$ts ? date('d/m H:i', $ts) : '', ''];
+};
+echo '<section class="card col12" id="envios">';
+echo '<div class="formSectionTitle" style="font-weight:700;margin-bottom:10px">Envios</div>';
+echo '<div class="zbStats">';
+echo '<div class="zbStat"><b>' . (int)$queue['waiting'] . '</b><span>na fila</span></div>';
+echo '<div class="zbStat"><b>' . (int)$queue['sent_today'] . ' / ' . (int)$sendRules['daily_limit'] . '</b><span>enviadas hoje</span></div>';
+echo '<div class="zbStat"><b>' . (int)$queue['failed'] . '</b><span>não enviadas</span></div>';
+if (!empty($sendRules['paused'])) {
+    echo '<div class="zbStat"><b>pausado</b><span>nada sai até clicar em Retomar envios</span></div>';
+} else {
+    echo '<div class="zbStat"><b>' . ($zbGate['ok'] ? 'agora' : h(date('d/m H:i', (int)$zbGate['next']))) . '</b><span>' . ($zbGate['ok'] ? 'pode enviar' : 'próximo envio · ' . h($zbGate['reason'])) . '</span></div>';
+}
+echo '</div>';
+echo '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">';
+if ($sendRules['paused']) {
+    echo '<form method="post" action="/admin_zoho_billing_post.php" style="margin:0"><input type="hidden" name="action" value="resume"><button class="btn btnPrimary" type="submit">Retomar envios</button></form>';
+} else {
+    echo '<form method="post" action="/admin_zoho_billing_post.php" style="margin:0" onsubmit="return confirm(\'Pausar os envios do Zoho? Os formulários continuam chegando e esperam na fila.\')"><input type="hidden" name="action" value="pause"><button class="btn" type="submit">Pausar envios</button></form>';
+}
+if ((int)$queue['failed'] > 0) {
+    echo '<form method="post" action="/admin_zoho_billing_post.php" style="margin:0" onsubmit="return confirm(\'Colocar de volta na fila as ' . (int)$queue['failed'] . ' mensagem(ns) não enviada(s)? Elas saem uma por vez, respeitando o intervalo e o horário permitido.\')"><input type="hidden" name="action" value="requeue_failed"><button class="btn" type="submit">Reenviar as não enviadas (' . (int)$queue['failed'] . ')</button></form>';
+}
+echo '</div>';
+if ($zbRows) {
+    echo '<div class="zbList"><div class="zbItem zbHead"><div>Recebido</div><div>Profissional / telefone</div><div>Situação</div></div>';
+    foreach ($zbRows as $zr) {
+        $zp = json_decode((string)($zr['payload'] ?? ''), true);
+        $zp = is_array($zp) ? $zp : [];
+        $st = (string)$zr['status'];
+        $err = trim((string)($zr['last_error'] ?? ''));
+        if ($st === 'success') {
+            $sit = '<span class="zbTag zbOk">Enviada</span> ' . h($zbFmt($zr['last_run_at']));
+        } elseif ($st === 'dead') {
+            $sit = '<span class="zbTag zbBad">Não enviada</span>' . ($err !== '' ? '<div class="zbErr">' . h(mb_strimwidth($err, 0, 160, '…')) . '</div>' : '');
+        } elseif ($st === 'running') {
+            $sit = '<span class="zbTag zbWait">Enviando</span>';
+        } else {
+            [$outAt, $outWhy] = $zbWhenOut($zr['next_run_at'] ?? null);
+            $outTxt = $outAt !== '' ? ' sai a partir de ' . h($outAt) : '';
+            if ($st === 'error' && !str_starts_with($err, 'Aguardando:')) {
+                $sit = '<span class="zbTag zbBad">Erro</span>' . ($outAt !== '' ? ' tenta de novo ' . h($outAt) : '')
+                    . ($err !== '' ? '<div class="zbErr">' . h(mb_strimwidth($err, 0, 160, '…')) . '</div>' : '');
+            } else {
+                $why = $outWhy !== '' ? $outWhy : (str_starts_with($err, 'Aguardando:') ? mb_substr($err, 12) : '');
+                $sit = '<span class="zbTag zbWait">Na fila</span>' . $outTxt
+                    . ($why !== '' ? '<div class="zbErr" style="color:hsl(var(--muted-foreground))">' . h($why) . '</div>' : '');
+            }
+        }
+        echo '<div class="zbItem"><div class="zbWhen"><span class="zbLbl">Recebido </span>' . h($zbFmt($zr['created_at'], $zbDbOffset)) . '</div>';
+        echo '<div><div style="font-weight:600">' . h((string)($zp['professional_name'] ?? '') !== '' ? (string)$zp['professional_name'] : '—') . '</div><div class="zbMuted">' . h((string)($zp['phone'] ?? '')) . (!empty($zp['test_mode']) ? ' · teste' : '') . '</div></div>';
+        echo '<div>' . $sit . '</div></div>';
+    }
+    echo '</div>';
+} else {
+    echo '<div class="zbMuted" style="margin-top:12px">Nenhum formulário do Zoho nas últimas 48 h.</div>';
 }
 echo '</section>';
 
