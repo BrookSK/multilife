@@ -867,6 +867,9 @@ function wa_gw_record_from_stored(array $m, string $chatJid): ?array
     $key = ['remoteJid' => (string)($m['chat_jid'] ?? $chatJid), 'fromMe' => $fromMe, 'id' => $id];
     if (str_ends_with($key['remoteJid'], '@g.us') && !$fromMe) {
         $key['participant'] = (string)($m['sender_jid'] ?? '');
+    } elseif (!$fromMe && str_ends_with((string)($m['sender_jid'] ?? ''), '@s.whatsapp.net')) {
+        // Conversa em LID: quem mandou traz o número real (o sistema aprende o par)
+        $key['senderPn'] = (string)$m['sender_jid'];
     }
     return ['key' => $key, 'pushName' => $fromMe ? '' : (string)($m['sender_display_name'] ?? ''), 'message' => $content,
         'messageType' => (string)array_key_first($content), 'messageTimestamp' => strtotime((string)($m['timestamp'] ?? '')) ?: time(), 'source' => 'gowa'];
@@ -881,7 +884,19 @@ function wa_gw_find_messages(array $ctx, array $body): array
         // Sem conversa: o GOWA não lista mensagens de todas as conversas de uma vez
         return wa_gw_resp(200, ['messages' => ['total' => 0, 'pages' => 0, 'currentPage' => $page, 'records' => []]]);
     }
-    $res = wa_gowa_http('GET', '/chat/' . rawurlencode($jid) . '/messages', ['limit' => $limit, 'offset' => ($page - 1) * $limit], null, $ctx['device'], 20);
+    $q = ['limit' => $limit, 'offset' => ($page - 1) * $limit];
+    // Período (formato da Evolution v2: where.messageTimestamp.gte/lte, ISO ou unix)
+    $tsWhere = is_array($body['where']['messageTimestamp'] ?? null) ? $body['where']['messageTimestamp'] : [];
+    foreach (['gte' => 'start_time', 'lte' => 'end_time'] as $from => $to) {
+        $v = $tsWhere[$from] ?? null;
+        if ($v !== null && $v !== '') {
+            $t = is_numeric($v) ? (int)$v : (int)strtotime((string)$v);
+            if ($t > 0) {
+                $q[$to] = gmdate('Y-m-d\TH:i:s\Z', $t);
+            }
+        }
+    }
+    $res = wa_gowa_http('GET', '/chat/' . rawurlencode($jid) . '/messages', $q, null, $ctx['device'], 20);
     if (!wa_gowa_ok($res)) {
         if ((int)$res['status'] === 404) {
             return wa_gw_resp(200, ['messages' => ['total' => 0, 'pages' => 0, 'currentPage' => $page, 'records' => []]]);
