@@ -185,6 +185,11 @@ if ($chatListOnly && function_exists('session_release')) {
     session_release(); // atualização da lista não trava as outras telas
 }
 
+// Quantas conversas a lista mostra: começa com 50 e a rolagem até o fim pede mais
+// (?list_limit=100, 150...; a atualização automática mantém o que já foi carregado).
+$chatListLimit = max(50, min(2000, (int)ceil(((int)($_GET['list_limit'] ?? 50)) / 50) * 50));
+$chatsHasMore = false;
+
 // Query string com os filtros atuais, usada em todos os links do chat.
 $chatFilterParams = ['type' => $chatType];
 if ($instanceFilter !== '') {
@@ -907,11 +912,13 @@ try {
                 $whereSQL
                 GROUP BY cc.remote_jid
                 ORDER BY lastMsgTimestamp DESC
-                LIMIT 50
+                LIMIT " . (int)$chatListLimit . "
             ");
             // Ordem dos "?": 2 subconsultas do SELECT, o JOIN e depois o WHERE.
             $stmt->execute(array_merge($listInstanceNames, $listInstanceNames, $listInstanceNames, $params));
             $chats = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            // Veio a página cheia: pode haver conversas mais antigas para carregar
+            $chatsHasMore = count($chats) >= $chatListLimit;
 
             // UM ITEM POR WHATSAPP: o mesmo contato conversando com 2 WhatsApps do
             // usuário vira 2 conversas separadas (cada uma com o seu histórico,
@@ -2132,6 +2139,9 @@ echo '.whatsapp-tab{padding:12px 16px;font-size:12px;font-weight:500;color:#5465
 echo '.whatsapp-tab:hover{background:#f5f6f6}';
 echo '.whatsapp-tab.active{color:#00a884;border-bottom-color:#00a884}';
 echo '.whatsapp-chats{flex:1;overflow-y:auto;background:#fff}';
+echo '.chat-list-more,.chat-list-end{display:flex;align-items:center;justify-content:center;gap:8px;padding:16px 12px;font-size:13px;color:#667781}';
+echo '.chat-list-spinner{width:16px;height:16px;border:2px solid #d1d7db;border-top-color:#00a884;border-radius:50%;animation:chatListSpin .8s linear infinite;flex:0 0 16px}';
+echo '@keyframes chatListSpin{to{transform:rotate(360deg)}}';
 echo '.whatsapp-chat-item{padding:12px 16px;border-bottom:1px solid #f0f2f5;cursor:pointer;transition:background .2s;display:flex;gap:12px;align-items:flex-start}';
 echo '.whatsapp-chat-item:hover{background:#f5f6f6}';
 echo '.whatsapp-chat-item.active{background:#e8f5e9}';
@@ -2823,7 +2833,18 @@ if ($chatType === 'grupos') {
             // Se tiver texto real (caption ou mensagem de texto), manter o texto
             // Não fazer nada, $lastMsg já tem o texto correto
             
-            $lastTime = isset($chat['lastMsgTimestamp']) && $chat['lastMsgTimestamp'] > 0 ? date('H:i', $chat['lastMsgTimestamp']) : '';
+            // Hoje: hora; ontem: "Ontem"; antes: data (as conversas antigas não parecem de hoje)
+            $lastTs = (int)($chat['lastMsgTimestamp'] ?? 0);
+            $lastTime = '';
+            if ($lastTs > 0) {
+                if (date('Y-m-d', $lastTs) === date('Y-m-d')) {
+                    $lastTime = date('H:i', $lastTs);
+                } elseif (date('Y-m-d', $lastTs) === date('Y-m-d', strtotime('-1 day'))) {
+                    $lastTime = 'Ontem';
+                } else {
+                    $lastTime = date('Y', $lastTs) === date('Y') ? date('d/m', $lastTs) : date('d/m/y', $lastTs);
+                }
+            }
             
             $initials = strtoupper(substr($chatName, 0, 2));
             $profilePic = $chat['profilePictureUrl'] ?? '';
@@ -2858,6 +2879,12 @@ if ($chatType === 'grupos') {
             }
             echo '</div>';
             echo '</a>';
+        }
+        // Rolagem infinita: ao chegar aqui, o navegador pede mais conversas (chat_web_functions.js)
+        if ($chatsHasMore) {
+            echo '<div class="chat-list-more" id="chatListMore" data-limit="' . (int)$chatListLimit . '"><span class="chat-list-spinner"></span>Carregando conversas mais antigas…</div>';
+        } elseif (count($chats) > 10) {
+            echo '<div class="chat-list-end" data-limit="' . (int)$chatListLimit . '">Não há conversas mais antigas</div>';
         }
     } else {
         echo '<div style="padding:40px 20px;text-align:center;color:#667781">';

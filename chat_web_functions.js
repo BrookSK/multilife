@@ -1352,28 +1352,92 @@ function updateChatListPreview(lastMsg) {
 // ATUALIZAÇÃO DA LISTA: recarrega só a lista de conversas (chat_web.php?list_only=1)
 // para a ordem e as prévias acompanharem mensagens novas, recebidas ou enviadas.
 let _listRefreshing = false;
-function refreshChatList() {
-  if (_listRefreshing || document.hidden) return;
+// Quantas conversas estão carregadas (50, 100, 150...): a atualização automática
+// pede o mesmo tanto para não "encolher" a lista de quem já rolou para baixo.
+window.chatListLimit = window.chatListLimit || 50;
+function refreshChatList(opts) {
+  opts = opts || {};
+  if (_listRefreshing || (document.hidden && !opts.force)) return;
   const list = document.getElementById('chatsList');
   if (!list) return;
   const f = window.chatFilters || {};
   if (['grupos', 'lista_espera', 'contatos'].indexOf(f.type) !== -1) return;
   _listRefreshing = true;
-  fetch(chatListUrl({}, window.chatId || '') + '&list_only=1', { credentials: 'same-origin', cache: 'no-store' })
+  const limit = opts.limit || window.chatListLimit || 50;
+  fetch(chatListUrl({}, window.chatId || '') + '&list_only=1&list_limit=' + limit, { credentials: 'same-origin', cache: 'no-store' })
     .then(r => (r.ok ? r.text() : ''))
     .then(html => {
       if (!html || html.indexOf('id="chatsList"') === -1) return; // ex.: sessão expirada
       const tmp = document.createElement('div');
       tmp.innerHTML = html;
       const fresh = tmp.querySelector('#chatsList');
-      if (fresh && fresh.innerHTML !== list.innerHTML) {
-        const scroll = list.scrollTop;
-        list.innerHTML = fresh.innerHTML;
-        list.scrollTop = scroll;
+      if (fresh) {
+        window.chatListLimit = limit;
+        if (fresh.innerHTML !== list.innerHTML) {
+          const scroll = opts.scroll != null ? opts.scroll : list.scrollTop;
+          list.innerHTML = fresh.innerHTML;
+          list.scrollTop = scroll;
+        }
       }
     })
     .catch(() => {})
-    .finally(() => { _listRefreshing = false; });
+    .finally(() => {
+      _listRefreshing = false;
+      if (opts.done) opts.done();
+    });
+}
+
+// ROLAGEM INFINITA da lista de conversas: chegou perto do fim e há mais
+// (#chatListMore com o carregando), pede mais 50 conversas, as mais antigas.
+let _listLoadingMore = false;
+function chatListMaybeLoadMore() {
+  const list = document.getElementById('chatsList');
+  const more = document.getElementById('chatListMore');
+  if (!list || !more || _listLoadingMore || _listRefreshing) return;
+  if (list.scrollTop + list.clientHeight < list.scrollHeight - 200) return;
+  _listLoadingMore = true;
+  const next = (parseInt(more.getAttribute('data-limit'), 10) || window.chatListLimit || 50) + 50;
+  refreshChatList({ force: true, limit: next, done: () => {
+    _listLoadingMore = false;
+    chatListSaveState();
+    // Lista ainda não enche a tela (tela alta): continua carregando
+    setTimeout(chatListMaybeLoadMore, 50);
+  } });
+}
+
+// Ao abrir uma conversa a página recarrega: guarda quantas conversas estavam
+// carregadas e a posição da rolagem, e restaura ao voltar (mesmos filtros).
+function chatListStateKey() {
+  const f = window.chatFilters || {};
+  return [f.type || 'all', f.instance || '', f.attendant || '', f.q || ''].join('|');
+}
+function chatListSaveState() {
+  const list = document.getElementById('chatsList');
+  if (!list) return;
+  try {
+    sessionStorage.setItem('chatListState', JSON.stringify({ key: chatListStateKey(), limit: window.chatListLimit || 50, scroll: list.scrollTop }));
+  } catch (e) {}
+}
+function chatListRestoreState() {
+  const list = document.getElementById('chatsList');
+  if (!list) return;
+  list.addEventListener('scroll', chatListMaybeLoadMore, { passive: true });
+  list.addEventListener('click', e => { if (e.target.closest && e.target.closest('a.whatsapp-chat-item')) chatListSaveState(); });
+  window.addEventListener('pagehide', chatListSaveState);
+  let st = null;
+  try { st = JSON.parse(sessionStorage.getItem('chatListState') || 'null'); } catch (e) {}
+  if (st && st.key === chatListStateKey() && st.limit > 50) {
+    // Recarrega já com as conversas que estavam abertas e volta para o mesmo ponto
+    refreshChatList({ force: true, limit: st.limit, scroll: st.scroll || 0, done: chatListMaybeLoadMore });
+  } else {
+    if (st && st.key === chatListStateKey() && st.scroll) list.scrollTop = st.scroll;
+    chatListMaybeLoadMore();
+  }
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', chatListRestoreState);
+} else {
+  chatListRestoreState();
 }
 
 // SINCRONIZAÇÃO DE RESERVA: busca na API do WhatsApp as últimas mensagens da conversa
