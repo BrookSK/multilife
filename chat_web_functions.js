@@ -1379,13 +1379,42 @@ function refreshChatList() {
 // SINCRONIZAÇÃO DE RESERVA: busca na API do WhatsApp as últimas mensagens da conversa
 // aberta e grava as que faltam (ex.: resposta enviada pelo celular que o webhook
 // não entregou). O polling mostra as novas em seguida.
+// Aviso discreto no topo da conversa enquanto sincroniza ("Sincronizando mensagens…")
+function chatSyncBadge(text, done) {
+  let el = document.getElementById('chatSyncBadge');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'chatSyncBadge';
+    el.style.cssText = 'position:fixed;top:calc(64px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:9990;background:#111b21;color:#fff;'
+      + 'font-size:12px;font-weight:600;padding:6px 12px;border-radius:999px;box-shadow:0 2px 8px rgba(0,0,0,.2);pointer-events:none;max-width:calc(100vw - 24px);'
+      + 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:opacity .3s';
+    document.body.appendChild(el);
+  }
+  clearTimeout(el._t);
+  if (!text) { el.style.opacity = '0'; el._t = setTimeout(() => { el.style.display = 'none'; }, 300); return; }
+  el.textContent = text;
+  el.style.display = '';
+  el.style.opacity = '1';
+  if (done) el._t = setTimeout(() => chatSyncBadge(''), 3500);
+}
+
 function syncOpenChatFromWhatsApp() {
   if (!window.chatId || window.chatId.indexOf('@g.us') !== -1 || document.hidden) return;
   const inst = chatCurrentInstance();
+  // Só mostra o aviso se a sincronização demorar (consulta rápida não pisca na tela)
+  const slow = setTimeout(() => chatSyncBadge('⟳ Sincronizando mensagens do WhatsApp…'), 600);
   fetch('/chat_sync_recent.php?chat_id=' + encodeURIComponent(window.chatId) + (inst ? '&instance=' + encodeURIComponent(inst) : ''), { credentials: 'same-origin', cache: 'no-store' })
     .then(r => r.json())
-    .then(d => { if (d && d.imported > 0) checkForNewMessages(); })
-    .catch(() => {});
+    .then(d => {
+      clearTimeout(slow);
+      if (d && d.imported > 0) {
+        chatSyncBadge('✓ ' + d.imported + (d.imported === 1 ? ' mensagem trazida' : ' mensagens trazidas') + ' do WhatsApp', true);
+        checkForNewMessages();
+      } else {
+        chatSyncBadge('');
+      }
+    })
+    .catch(() => { clearTimeout(slow); chatSyncBadge(''); });
 }
 
 function startChatPolling() {

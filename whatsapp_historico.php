@@ -257,6 +257,19 @@ $initial = $current ? wa_hist_view($current) : null;
         + (miss ? ' <span class="whTag whBad">falta no sistema</span>' : '') + '</div></div>';
     }).join('');
   }
+  // Situação do número no GOWA (quando ele não tem nada da conversa)
+  function diagHtml(d) {
+    if (!d) return '';
+    var st = {open: 'conectado', connecting: 'conectando', close: 'desconectado'}[d.state] || (d.state || '—');
+    var rows = '<div class="whNums" style="margin-bottom:8px"><div><b>Versão do GOWA</b>' + esc(d.version || 'não informada') + (d.old ? ' <span class="whTag whBad">antiga</span>' : '') + '</div>'
+      + '<div><b>Aparelho no GOWA</b>' + esc(d.device_id || '—') + '</div><div><b>Situação</b>' + esc(st) + '</div>'
+      + '<div><b>Número conectado</b>' + esc((d.jid || '—').replace(/[:@].*$/, '')) + '</div>'
+      + '<div><b>Conversas guardadas no GOWA</b>' + (d.chats_total === null ? '—' : esc(d.chats_total)) + '</div></div>';
+    var recent = d.recent && d.recent.length ? '<div class="whMuted" style="margin-bottom:6px">Conversas mais recentes que o GOWA tem: '
+      + d.recent.map(function (c) { return esc((c.name || c.jid) + ' (' + when(c.ts) + ')'); }).join(' · ') + '</div>' : '';
+    return '<div class="whCol" style="margin-bottom:12px"><b>Situação deste número no GOWA</b>' + rows + recent
+      + (d.verdict ? '<div class="whNote" style="font-size:13px;font-weight:600">' + esc(d.verdict) + '</div>' : '') + '</div>';
+  }
   window.whPeek = function (ev) {
     if (ev) ev.preventDefault();
     var n = $('whPeekNum').value.trim();
@@ -266,7 +279,7 @@ $initial = $current ? wa_hist_view($current) : null;
     $('whPeekOut').innerHTML = '<div class="whMuted">Conferindo…</div>';
     post({action: 'peek', chat: n}).then(function (r) {
       b.disabled = false;
-      if (!r.ok) { $('whPeekOut').innerHTML = '<div class="whErr">' + esc(r.error || 'Não foi possível conferir.') + '</div>'; $('whPeekImport').style.display = 'none'; return; }
+      if (!r.ok) { $('whPeekOut').innerHTML = '<div class="whErr">' + esc(r.error || 'Não foi possível conferir.') + '</div>' + diagHtml(r.diag); $('whPeekImport').style.display = 'none'; return; }
       var p = r.peek;
       peekJid = p.api_jid;
       var missing = p.api.filter(function (m) { return !m.in_system; }).length;
@@ -274,7 +287,8 @@ $initial = $current ? wa_hist_view($current) : null;
         ? '<div class="whErr" style="margin-bottom:10px">Este WhatsApp não tem nenhuma mensagem guardada com ' + esc(p.api_jid || n) + '. As mensagens dessa conversa não chegaram a esta conexão: confira se é o WhatsApp certo (o nome aparece embaixo do contato no Chat ao Vivo).</div>'
         : (missing ? '<div class="whNote" style="margin-bottom:10px">' + missing + ' mensagem(ns) estão no WhatsApp e faltam no sistema: use "Trazer esta conversa".</div>'
                    : '<div class="whMuted" style="margin-bottom:10px">Tudo o que o WhatsApp tem guardado já está no sistema. Se falta mensagem no celular, ela não chegou a esta conexão.</div>');
-      $('whPeekOut').innerHTML = head + '<div class="whCols"><div class="whCol"><b>No WhatsApp (o que esta conexão recebeu)</b>' + list(p.api, true)
+      if (p.found_by_name) head = '<div class="whMuted" style="margin-bottom:6px">O GOWA guarda esta conversa com outro identificador (' + esc(p.api_jid) + '): encontrada pelo nome "' + esc(p.found_by_name) + '".</div>' + head;
+      $('whPeekOut').innerHTML = head + diagHtml(r.diag) + '<div class="whCols"><div class="whCol"><b>No WhatsApp (o que esta conexão recebeu)</b>' + list(p.api, true)
         + '</div><div class="whCol"><b>No sistema</b>' + list(p.system, false) + '</div></div>';
       $('whPeekImport').style.display = p.api.length ? '' : 'none';
     }).catch(function () { b.disabled = false; $('whPeekOut').innerHTML = '<div class="whErr">Sem resposta do servidor.</div>'; });
