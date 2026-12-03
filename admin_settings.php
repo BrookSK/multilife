@@ -2042,11 +2042,6 @@ WAJS;
                     }
                 }
 
-                // Trazer mensagens dos últimos dias para o Chat ao Vivo (app/wa_history_sync.php)
-                if (function_exists('wa_hist_unsupported_reason') && wa_hist_unsupported_reason($liName) === '') {
-                    echo '<a class="btn" href="/whatsapp_historico.php?de=config&amp;instance=' . rawurlencode($liName) . '" style="font-size:11px;padding:4px 10px;margin-right:6px" title="Traz para o Chat ao Vivo as mensagens dos últimos dias deste WhatsApp, sem desconectar">📥 Trazer histórico</a>';
-                }
-
                 // Botão Desconectar (logout sem remover o vínculo) — só quando conectada (não existe na API oficial)
                 if ($liConnStatus === 'connected' && $waProv !== 'cloud') {
                     echo '<button type="button" class="btn" style="font-size:11px;padding:4px 10px;margin-right:6px;background:#f59e0b;color:white;border:none" onclick="waInstDisconnect(\'' . h($liName) . '\')">⏸ Desconectar</button>';

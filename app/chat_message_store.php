@@ -445,10 +445,7 @@ function chat_import_wa_record(array $rec, string $instanceName, string $convers
                 $fromMe, $ts, $senderName, $extId,
             ]);
         $newId = (int)db()->lastInsertId();
-        // "Trazer mensagens dos últimos dias" (app/wa_history_sync.php): mensagem antiga de
-        // propósito, não é atraso do webhook e não reabre conversa concluída
-        $history = !empty($GLOBALS['CHAT_IMPORT_HISTORY']);
-        if (!$history && function_exists('wa_event_log')) {
+        if (function_exists('wa_event_log')) {
             // Mensagem que o webhook não tinha entregue até agora: o atraso fica visível no log
             $lateSec = max(0, time() - $ts);
             wa_event_log($lateSec > 60 ? 'warn' : 'info', 'processamento', 'importada_pela_sincronizacao', [
@@ -468,7 +465,7 @@ function chat_import_wa_record(array $rec, string $instanceName, string $convers
                        WHERE remote_jid = ? AND (last_message_timestamp IS NULL OR last_message_timestamp <= ?)")
             ->execute([$ts, $text, $type, $jid, $ts]);
         // Resposta do contato reabre a conversa concluída (mesma regra do webhook)
-        if (!$fromMe && !$history) {
+        if (!$fromMe) {
             db()->prepare("UPDATE chat_contacts SET status = 'aguardando', updated_at = CURRENT_TIMESTAMP
                            WHERE remote_jid = ? AND status = 'resolvido'")
                 ->execute([$jid]);
