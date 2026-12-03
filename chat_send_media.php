@@ -203,12 +203,9 @@ try {
     $mediaUrl = '/uploads/chat_media/' . date('Y-m') . '/' . $uniqueFileName;
     error_log("[$debugId] URL da mídia: $mediaUrl");
     
-    // Transcrição de áudio (se aplicável)
+    // Transcrição: fica vazia; o botão "Transcrever Áudio" do chat faz quando pedirem.
+    // (Antes gravava um texto provisório, que o botão devolvia como se fosse a transcrição.)
     $transcription = null;
-    if ($mediaType === 'audio') {
-        $transcription = '[Transcrição automática será implementada]';
-        error_log("[$debugId] Áudio detectado - transcrição placeholder adicionada");
-    }
     
     // Buscar configurações da API do WhatsApp
     $baseUrl = wa_api_base_url();
@@ -349,7 +346,7 @@ try {
     
     error_log("[$debugId] === UPLOAD CONCLUÍDO COM SUCESSO ===");
     
-} catch (Exception $e) {
+} catch (Throwable $e) {
     error_log("[$debugId] === ERRO EXCEPTION ===");
     error_log("[$debugId] Mensagem: " . $e->getMessage());
     error_log("[$debugId] Arquivo: " . $e->getFile());

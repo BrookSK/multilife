@@ -306,6 +306,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $instanceName = $api->getInstance();
                 $sendOptions = $isGroupMsg ? [] : ['delay' => 1200];
                 $res = $api->sendText($remoteJid, $message, $sendOptions);
+                // Grupo: o número escolhido não está conectado (ex.: número antigo sem
+                // aparelho no GOWA) → tenta pelos outros números do grupo, conectados primeiro
+                if ($isGroupMsg && whatsapp_send_error_is_session($res)) {
+                    $tried = [$api->getInstance()];
+                    foreach (whatsapp_group_send_candidates($currentUserId, $remoteJid) as $altInst) {
+                        if (in_array($altInst, $tried, true) || count($tried) >= 4) {
+                            continue;
+                        }
+                        $tried[] = $altInst;
+                        try {
+                            $altApi = new WhatsAppApi($baseUrl, $apiKey, $altInst);
+                            $altRes = $altApi->sendText($remoteJid, $message, $sendOptions);
+                        } catch (Throwable $altEx) {
+                            error_log("[$debugId] grupo: tentativa por '$altInst' falhou: " . $altEx->getMessage());
+                            continue;
+                        }
+                        $altCode = (int)($altRes['status'] ?? 0);
+                        error_log("[$debugId] grupo: '" . $tried[0] . "' sem conexão, tentou '$altInst' → HTTP $altCode");
+                        if ($altCode === 200 || $altCode === 201) {
+                            $api = $altApi;
+                            $res = $altRes;
+                            $instanceName = $altInst;
+                            break;
+                        }
+                        if (!whatsapp_send_error_is_session($altRes)) {
+                            $res = $altRes; // erro de outro tipo: mostra esse
+                            break;
+                        }
+                    }
+                }
             } catch (Exception $apiEx) {
                 $res = ['status' => 0, 'json' => null, 'body_raw' => $apiEx->getMessage()];
             }
@@ -3331,28 +3361,38 @@ function toggleRec(){
   } else {
     if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){alert("Navegador não suporta gravação");return;}
     navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
-      _rec=new MediaRecorder(stream);_chunks=[];
+      // 32 kbps (qualidade de nota de voz): o padrão do navegador (~128 kbps) deixava o
+      // arquivo 4x maior e áudios de poucos segundos já passavam do limite do servidor
+      var recOpts={audioBitsPerSecond:32000};
+      try{if(window.MediaRecorder&&MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported("audio/webm;codecs=opus")){recOpts.mimeType="audio/webm;codecs=opus";}}catch(e){}
+      try{_rec=new MediaRecorder(stream,recOpts);}catch(e){_rec=new MediaRecorder(stream);}
+      _chunks=[];
       _rec.ondataavailable=function(e){_chunks.push(e.data);};
       _rec.onstop=function(){
         stream.getTracks().forEach(function(t){t.stop();});
         var blob=new Blob(_chunks,{type:"audio/webm"});
-        var reader=new FileReader();
-        reader.onloadend=function(){
-          var base64=reader.result.split(",")[1];
-          var chatId=window.chatId||new URLSearchParams(window.location.search).get("chat")||"";
-          if(!chatId){alert("Selecione um chat primeiro");return;}
-          var fd=new FormData();
-          fd.append("remote_jid",chatId);
-          fd.append("media_type","audio");
-          fd.append("audio_base64",base64);
-          fd.append("file_name","audio.webm");
-          fd.append("instance",(typeof chatCurrentInstance==="function"?chatCurrentInstance():""));
-          fetch("/chat_send_media.php",{method:"POST",body:fd})
-          .then(function(r){return r.json();})
-          .then(function(d){if(d.success)location.reload();else alert("Erro: "+(d.error||"falha"));})
-          .catch(function(e){alert("Erro: "+e.message);});
-        };
-        reader.readAsDataURL(blob);
+        var chatId=window.chatId||new URLSearchParams(window.location.search).get("chat")||"";
+        if(!chatId){alert("Selecione um chat primeiro");return;}
+        // Vai como ARQUIVO (antes ia como texto base64 num campo do formulário, e o
+        // servidor recusa campo de texto grande: áudio longo voltava uma página de erro)
+        var fd=new FormData();
+        fd.append("remote_jid",chatId);
+        fd.append("media_type","audio");
+        fd.append("media",blob,"audio.webm");
+        fd.append("instance",(typeof chatCurrentInstance==="function"?chatCurrentInstance():""));
+        var sending=document.createElement("div");sending.id="recSending";
+        sending.style.cssText="position:fixed;bottom:80px;right:20px;background:#00a884;color:white;padding:12px 20px;border-radius:24px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.3);z-index:1000";
+        sending.textContent="Enviando áudio...";
+        document.body.appendChild(sending);
+        fetch("/chat_send_media.php",{method:"POST",body:fd,credentials:"same-origin"})
+        .then(function(r){return r.text().then(function(t){
+          try{return JSON.parse(t);}catch(e){
+            var why=r.status===413?"o áudio passou do tamanho que o servidor aceita":(r.status===403?"o servidor bloqueou o envio":(r.status>=500?"erro no servidor":"resposta inesperada do servidor"));
+            return {success:false,error:"Não foi possível enviar o áudio ("+why+", HTTP "+r.status+"). Tente um áudio mais curto."};
+          }
+        });})
+        .then(function(d){sending.remove();if(d.success)location.reload();else alert("Erro: "+(d.error||"falha"));})
+        .catch(function(e){sending.remove();alert("Erro: "+e.message);});
       };
       _rec.start();
       document.getElementById("audioRecordBtn").style.background="#dc2626";

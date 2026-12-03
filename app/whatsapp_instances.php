@@ -216,6 +216,13 @@ function whatsapp_user_instance_names(int $userId): array
  */
 function whatsapp_chat_instance_for_user(int $userId, string $jid, string $requested = ''): string
 {
+    // Grupo: o número que está no grupo e conectado agora (ver whatsapp_group_send_candidates)
+    if (strpos($jid, '@g.us') !== false) {
+        $groupCandidates = whatsapp_group_send_candidates($userId, $jid, $requested);
+        if ($groupCandidates) {
+            return $groupCandidates[0];
+        }
+    }
     $allowed = whatsapp_user_instance_names($userId);
     if ($requested !== '' && in_array($requested, $allowed, true)) {
         return $requested;
@@ -240,6 +247,122 @@ function whatsapp_chat_instance_for_user(int $userId, string $jid, string $reque
     }
     $own = whatsapp_get_user_instance($userId);
     return (string)($own['instance_name'] ?? ($allowed[0] ?? ''));
+}
+
+/**
+ * O número está conectado agora? No GOWA vale a situação lida do próprio GOWA
+ * (gowa_state = 'open'): números antigos que nunca foram aparelhos no GOWA
+ * continuam com o connection_status da integração anterior ("connected"), e o
+ * envio por eles volta "desconectado no GOWA".
+ */
+function whatsapp_instance_is_live(string $instanceName): bool
+{
+    static $cache = [];
+    if ($instanceName === '') {
+        return false;
+    }
+    if (array_key_exists($instanceName, $cache)) {
+        return $cache[$instanceName];
+    }
+    $live = false;
+    try {
+        if (function_exists('wa_instance_provider') && wa_instance_provider($instanceName) === 'gowa' && function_exists('wa_gowa_ensure_schema')) {
+            wa_gowa_ensure_schema();
+            $st = db()->prepare("SELECT gowa_state FROM whatsapp_instances WHERE instance_name = ? AND status = 'active' ORDER BY id DESC LIMIT 1");
+            $st->execute([$instanceName]);
+            $live = strtolower((string)($st->fetchColumn() ?: '')) === 'open';
+        } else {
+            $st = db()->prepare("SELECT connection_status FROM whatsapp_instances WHERE instance_name = ? AND status = 'active' ORDER BY id DESC LIMIT 1");
+            $st->execute([$instanceName]);
+            $live = in_array(strtolower((string)($st->fetchColumn() ?: '')), ['connected', 'open'], true);
+        }
+    } catch (Throwable $e) {
+        $live = false;
+    }
+    return $cache[$instanceName] = $live;
+}
+
+/**
+ * Números do usuário que podem mandar mensagem num grupo, na ordem de preferência:
+ * o pedido (filtro/conversa), o dono do grupo (o que a captação usou), o da
+ * conversa, os que já mandaram mensagem no grupo, o do usuário e o número dos
+ * grupos. Só números da integração dos grupos; os conectados agora vêm primeiro.
+ *
+ * Antes a escolha olhava só o banco, sem ver a conexão: o envio saía por um número
+ * antigo (sem aparelho no GOWA) e voltava "desconectado", mesmo com a captação
+ * tendo ido pelo número certo.
+ *
+ * @return string[]
+ */
+function whatsapp_group_send_candidates(int $userId, string $groupJid, string $requested = ''): array
+{
+    $allowed = whatsapp_user_instance_names($userId);
+    $order = [];
+    $add = static function (string $name) use (&$order, $allowed): void {
+        $name = trim($name);
+        if ($name !== '' && in_array($name, $allowed, true) && !in_array($name, $order, true)) {
+            $order[] = $name;
+        }
+    };
+    $add($requested);
+    try {
+        $st = db()->prepare("SELECT instance_name FROM whatsapp_groups WHERE evolution_group_jid = ? AND instance_name IS NOT NULL AND instance_name <> '' ORDER BY id DESC LIMIT 1");
+        $st->execute([$groupJid]);
+        $add((string)($st->fetchColumn() ?: ''));
+    } catch (Throwable $e) {}
+    try {
+        $st = db()->prepare('SELECT instance_name FROM chat_contacts WHERE remote_jid = ? LIMIT 1');
+        $st->execute([$groupJid]);
+        $add((string)($st->fetchColumn() ?: ''));
+    } catch (Throwable $e) {}
+    try {
+        $st = db()->prepare("SELECT instance_name FROM chat_messages WHERE remote_jid = ? AND instance_name IS NOT NULL AND instance_name <> ''
+                             GROUP BY instance_name ORDER BY MAX(from_me) DESC, MAX(id) DESC LIMIT 10");
+        $st->execute([$groupJid]);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $n) {
+            $add((string)$n);
+        }
+    } catch (Throwable $e) {}
+    $own = whatsapp_get_user_instance($userId);
+    $add((string)($own['instance_name'] ?? ''));
+    if (function_exists('wa_groups_instance')) {
+        $add((string)wa_groups_instance());
+    }
+    // Número de outra integração o roteador trocaria pelo dos grupos: fica de fora
+    if (function_exists('wa_instance_is_groups')) {
+        $sameProvider = array_values(array_filter($order, static fn($n) => wa_instance_is_groups($n)));
+        if ($sameProvider) {
+            $order = $sameProvider;
+        }
+    }
+    if (count($order) > 1 && function_exists('wa_provider_in_use') && wa_provider_in_use('gowa')
+        && function_exists('wa_gowa_configured') && wa_gowa_configured() && function_exists('wa_gowa_poll_states')) {
+        try {
+            wa_gowa_poll_states(); // situação de cada número no GOWA (no máximo 1 vez por minuto)
+        } catch (Throwable $e) {}
+    }
+    $live = array_values(array_filter($order, static fn($n) => whatsapp_instance_is_live($n)));
+    return array_values(array_merge($live, array_diff($order, $live)));
+}
+
+/**
+ * O envio falhou porque o número não está conectado (ou não existe) na integração?
+ * Nesse caso vale tentar por outro número do grupo.
+ */
+function whatsapp_send_error_is_session(array $res): bool
+{
+    $status = (int)($res['status'] ?? 0);
+    if ($status >= 200 && $status < 300) {
+        return false;
+    }
+    $text = mb_strtolower((string)($res['body_raw'] ?? '') . ' ' . json_encode($res['json'] ?? null, JSON_UNESCAPED_UNICODE));
+    foreach (['desconectado no gowa', 'não existe como aparelho', 'not logged', 'not login', 'not connected', 'device not found',
+                 'device_not_found', 'sessionerror', 'no sessions', 'connection closed', 'does not exist'] as $marker) {
+        if (str_contains($text, $marker)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
