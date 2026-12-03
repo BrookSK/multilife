@@ -204,6 +204,41 @@ function wa_hist_jid_candidates(string $input): array
 }
 
 /**
+ * Últimas mensagens de uma conversa na API do WhatsApp, resumidas para a tela.
+ * $err recebe o erro da API ('' = respondeu).
+ */
+function wa_hist_peek_one(WhatsAppApi $api, string $instanceName, string $jid, int $limit, string &$err = ''): array
+{
+    $err = '';
+    $res = $api->request('POST', '/chat/findMessages/' . rawurlencode($instanceName), [], [
+        'where' => ['key' => ['remoteJid' => $jid]], 'page' => 1, 'offset' => $limit,
+    ], 20);
+    $code = (int)($res['status'] ?? 0);
+    if ($code < 200 || $code >= 300) {
+        $j = $res['json'] ?? null;
+        $m = is_array($j) ? ($j['response']['message'] ?? '') : '';
+        $err = 'A API do WhatsApp respondeu HTTP ' . $code . ($m !== '' && $m !== [] ? ': ' . (is_array($m) ? implode(' ', array_map('strval', $m)) : (string)$m) : '');
+        return [];
+    }
+    $items = [];
+    foreach (chat_wa_records($res['json'] ?? null) as $rec) {
+        $key = (array)($rec['key'] ?? []);
+        $msg = (array)($rec['message'] ?? []);
+        $text = (string)($msg['conversation'] ?? ($msg['extendedTextMessage']['text'] ?? ''));
+        if ($text === '') {
+            foreach (['imageMessage' => '[Imagem]', 'videoMessage' => '[Vídeo]', 'audioMessage' => '[Áudio]', 'documentMessage' => '[Documento]', 'stickerMessage' => '[Sticker]'] as $k => $ph) {
+                if (isset($msg[$k])) {
+                    $text = (string)($msg[$k]['caption'] ?? '') ?: $ph;
+                    break;
+                }
+            }
+        }
+        $items[] = ['id' => (string)($key['id'] ?? ''), 'ts' => chat_wa_record_ts($rec), 'from_me' => !empty($key['fromMe']), 'text' => mb_substr($text, 0, 120)];
+    }
+    return $items;
+}
+
+/**
  * Conferir uma conversa: últimas mensagens que a API do WhatsApp (GOWA) tem guardadas
  * e as que o sistema tem, para ver onde está a diferença.
  * @return array{ok:bool, error:string, api_jid:string, conv_jid:string, api:array, system:array}
@@ -219,40 +254,49 @@ function wa_hist_peek(string $instanceName, string $input, int $limit = 15): arr
     $api = new WhatsAppApi((string)wa_api_base_url(), (string)wa_api_key(), $instanceName);
     $firstErr = '';
     foreach ($cands as $jid) {
-        $res = $api->request('POST', '/chat/findMessages/' . rawurlencode($instanceName), [], [
-            'where' => ['key' => ['remoteJid' => $jid]], 'page' => 1, 'offset' => $limit,
-        ], 20);
-        $code = (int)($res['status'] ?? 0);
-        if ($code < 200 || $code >= 300) {
-            $j = $res['json'] ?? null;
-            $firstErr = $firstErr !== '' ? $firstErr : 'A API do WhatsApp respondeu HTTP ' . $code
-                . (is_array($j) && !empty($j['response']['message']) ? ': ' . (is_array($j['response']['message']) ? implode(' ', $j['response']['message']) : (string)$j['response']['message']) : '');
+        $err = '';
+        $items = wa_hist_peek_one($api, $instanceName, $jid, $limit, $err);
+        if ($err !== '') {
+            $firstErr = $firstErr !== '' ? $firstErr : $err;
             continue;
         }
-        $recs = chat_wa_records($res['json'] ?? null);
-        if (!$recs && $out['api_jid'] === '') {
+        if ($out['api_jid'] === '' || $items) {
             $out['api_jid'] = $jid;
-            continue;
         }
-        if ($recs) {
-            $out['api_jid'] = $jid;
-            $ids = [];
-            foreach ($recs as $rec) {
-                $key = (array)($rec['key'] ?? []);
-                $msg = (array)($rec['message'] ?? []);
-                $text = (string)($msg['conversation'] ?? ($msg['extendedTextMessage']['text'] ?? ''));
-                if ($text === '') {
-                    foreach (['imageMessage' => '[Imagem]', 'videoMessage' => '[Vídeo]', 'audioMessage' => '[Áudio]', 'documentMessage' => '[Documento]', 'stickerMessage' => '[Sticker]'] as $k => $ph) {
-                        if (isset($msg[$k])) {
-                            $text = (string)($msg[$k]['caption'] ?? '') ?: $ph;
-                            break;
-                        }
-                    }
-                }
-                $ids[] = (string)($key['id'] ?? '');
-                $out['api'][] = ['id' => (string)($key['id'] ?? ''), 'ts' => chat_wa_record_ts($rec), 'from_me' => !empty($key['fromMe']), 'text' => mb_substr($text, 0, 120)];
-            }
+        if ($items) {
+            $out['api'] = $items;
             break;
+        }
+    }
+    // GOWA sem nada pelo número: a conversa pode estar guardada com outro id (LID).
+    // Procura pelo nome do contato na lista de conversas do GOWA.
+    if (!$out['api'] && function_exists('wa_instance_provider') && wa_instance_provider($instanceName) === 'gowa' && !str_contains($cands[0], '@g.us')) {
+        try {
+            $stN = db()->prepare("SELECT COALESCE(NULLIF(custom_name, ''), contact_name) FROM chat_contacts WHERE remote_jid = ? LIMIT 1");
+            $stN->execute([chat_store_normalize_jid($cands[0])]);
+            $cName = trim((string)($stN->fetchColumn() ?: ''));
+        } catch (Throwable $e) {
+            $cName = '';
+        }
+        if ($cName !== '' && !ctype_digit($cName)) {
+            $sr = wa_gowa_http('GET', '/chats', ['limit' => 5, 'offset' => 0, 'search' => $cName], null, wa_gowa_device_id($instanceName), 15);
+            $found = wa_gowa_ok($sr) ? (array)(((array)wa_gowa_results($sr))['data'] ?? []) : [];
+            foreach ($found as $c) {
+                $alt = (string)($c['jid'] ?? '');
+                if ($alt === '' || in_array($alt, $cands, true) || str_ends_with($alt, '@g.us')) {
+                    continue;
+                }
+                $p2 = wa_hist_peek_one($api, $instanceName, $alt, $limit);
+                if ($p2) {
+                    if (str_ends_with($alt, '@lid')) {
+                        chat_lid_remember($alt, chat_store_normalize_jid($cands[0]));
+                    }
+                    $out['api_jid'] = $alt;
+                    $out['api'] = $p2;
+                    $out['found_by_name'] = $cName;
+                    break;
+                }
+            }
         }
     }
     if ($out['api_jid'] === '' && $firstErr !== '') {
@@ -285,6 +329,52 @@ function wa_hist_peek(string $instanceName, string $input, int $limit = 15): arr
     unset($m);
     $out['ok'] = true;
     return $out;
+}
+
+/**
+ * GOWA: situação do número para o "Conferir" (versão do GOWA, conexão do aparelho e
+ * quantas conversas ele tem guardadas), com um veredito em português.
+ */
+function wa_hist_gowa_diag(string $instanceName): array
+{
+    $d = ['version' => '', 'old' => false, 'device_id' => wa_gowa_device_id($instanceName), 'state' => '', 'jid' => '', 'exists' => null,
+        'chats_total' => null, 'recent' => [], 'verdict' => ''];
+    try {
+        $info = wa_gowa_http('GET', '/app/info', [], null, null, 8);
+        if (wa_gowa_ok($info)) {
+            $d['version'] = (string)(((array)wa_gowa_results($info))['version'] ?? '');
+            $d['old'] = $d['version'] !== '' && version_compare(ltrim($d['version'], 'vV'), '9.12.0', '<');
+        }
+        $st = wa_gowa_device_state($instanceName, 8);
+        $d['state'] = (string)$st['state'];
+        $d['jid'] = (string)$st['jid'];
+        $d['exists'] = (bool)$st['exists'];
+        $res = wa_gowa_http('GET', '/chats', ['limit' => 5, 'offset' => 0], null, $d['device_id'], 15);
+        if (wa_gowa_ok($res)) {
+            $r = (array)wa_gowa_results($res);
+            $list = is_array($r['data'] ?? null) ? $r['data'] : [];
+            $d['chats_total'] = (int)($r['pagination']['total'] ?? count($list));
+            foreach ($list as $c) {
+                if (is_array($c)) {
+                    $d['recent'][] = ['name' => (string)($c['name'] ?? ''), 'jid' => (string)($c['jid'] ?? ''), 'ts' => wa_hist_ts($c['last_message_time'] ?? '')];
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('[WA_HIST] diag: ' . $e->getMessage());
+    }
+    if ($d['exists'] === false) {
+        $d['verdict'] = 'O GOWA não tem o aparelho "' . $d['device_id'] . '" ligado a este WhatsApp. Reconecte o número pelo QR Code em Configurações → WhatsApp.';
+    } elseif ($d['state'] !== 'open') {
+        $d['verdict'] = 'Este número não está conectado no GOWA agora (situação: ' . ($d['state'] !== '' ? $d['state'] : 'desconhecida') . '). Sem conexão, nada chega ao GOWA.';
+    } elseif ($d['chats_total'] === 0) {
+        $d['verdict'] = 'O GOWA está conectado, mas não tem NENHUMA conversa guardada para este número. Isso acontece depois de desconectar e conectar de novo pelo QR Code: '
+            . 'o GOWA começa vazio e só recebe o histórico que o celular manda ao conectar.'
+            . ($d['old'] ? ' A versão do GOWA (' . $d['version'] . ') é anterior à 9.12, que corrigiu justamente a leitura das conversas depois de conectar: atualize o GOWA.' : '');
+    } elseif ($d['old']) {
+        $d['verdict'] = 'A versão do GOWA (' . $d['version'] . ') é anterior à 9.12: ela pode guardar as conversas separadas depois de reconectar e não tem o pedido de histórico ao celular. Atualize o GOWA.';
+    }
+    return $d;
 }
 
 function wa_hist_get(int $id): ?array

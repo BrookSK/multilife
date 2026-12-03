@@ -42,7 +42,9 @@ try {
             $reply(['ok' => false, 'error' => $why]);
         }
         $p = wa_hist_peek($instance, (string)($_POST['chat'] ?? ''), 15);
-        $reply($p['ok'] ? ['ok' => true, 'peek' => $p] : ['ok' => false, 'error' => $p['error']]);
+        // Nada do lado do WhatsApp: explica por quê (versão do GOWA, conexão, conversas guardadas)
+        $diag = (!$p['ok'] || !$p['api']) && wa_instance_provider($instance) === 'gowa' ? wa_hist_gowa_diag($instance) : null;
+        $reply($p['ok'] ? ['ok' => true, 'peek' => $p, 'diag' => $diag] : ['ok' => false, 'error' => $p['error'], 'diag' => $diag]);
     }
     if ($action === 'start') {
         $only = trim((string)($_POST['chat'] ?? ''));
