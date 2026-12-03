@@ -49,16 +49,16 @@ if ($chatType === '') {
     $chatType = 'all';
 }
 
-// Buscar configurações da Evolution API
+// Buscar configurações da API do WhatsApp
 // MULTI-INSTÂNCIA: Usar a instância do usuário logado (se tiver), senão a padrão
-$baseUrl = admin_setting_get('evolution.base_url');
-$apiKey = admin_setting_get('evolution.api_key');
+$baseUrl = wa_api_base_url();
+$apiKey = wa_api_key();
 
 $currentUserId = (int)($_SESSION['auth_user_id'] ?? 0);
 $userInstance = whatsapp_get_user_instance($currentUserId);
 // Assinatura das mensagens: nome do usuário logado (sem asteriscos, que quebrariam o negrito)
 $chatSignatureName = trim(str_replace(['*', "\n", "\r"], ' ', (string)(auth_user()['name'] ?? '')));
-$instanceName = $userInstance ? $userInstance['instance_name'] : admin_setting_get('evolution.instance');
+$instanceName = $userInstance ? $userInstance['instance_name'] : wa_default_instance();
 
 // FILTRO POR WHATSAPP: mostrar apenas as instâncias vinculadas ao usuário logado
 $availableInstances = [];
@@ -116,7 +116,7 @@ if ($instanceFromSession && $instanceFilter !== '' && $selectedChat !== '' && st
         $stBelongs->execute([$selectedChat, $instanceFilter, $selectedChat, $instanceFilter]);
         if (!$stBelongs->fetchColumn()) {
             $instanceFilter = '';
-            $instanceName = $userInstance ? $userInstance['instance_name'] : admin_setting_get('evolution.instance');
+            $instanceName = $userInstance ? $userInstance['instance_name'] : wa_default_instance();
         }
     } catch (Throwable $e) {
         error_log('[CHAT] Erro ao validar instancia da conversa: ' . $e->getMessage());
@@ -132,13 +132,13 @@ $userInstanceNames = array_values(array_filter(array_map(
     $availableInstances
 ), static fn($n) => $n !== ''));
 $chatInstance = '';
-if ($instanceFilter !== '') {
+// ?ci= escolhido de propósito (ex.: Lista de Espera abre pelo WhatsApp que enviou a
+// captação, Nova Conversa pelo WhatsApp escolhido) vale mais que o filtro da lista.
+$ciParam = isset($_GET['ci']) ? trim((string)$_GET['ci']) : '';
+if ($ciParam !== '' && in_array($ciParam, $userInstanceNames, true)) {
+    $chatInstance = $ciParam;
+} elseif ($instanceFilter !== '') {
     $chatInstance = $instanceFilter;
-} else {
-    $ciParam = isset($_GET['ci']) ? trim((string)$_GET['ci']) : '';
-    if ($ciParam !== '' && in_array($ciParam, $userInstanceNames, true)) {
-        $chatInstance = $ciParam;
-    }
 }
 // Conversa privada aberta sem WhatsApp definido (link de outra tela): se o contato
 // tem mensagens em mais de um WhatsApp do usuário, abre no mais recente para não misturar.
@@ -202,8 +202,8 @@ $success = '';
 $error = '';
 $debugConsole = [];
 
-// Função para formatar telefone no padrão Evolution API
-function format_phone_evolution($phone) {
+// Função para formatar telefone no padrão API do WhatsApp
+function format_phone_whatsapp($phone) {
     if (empty($phone)) return '';
     
     // Remover todos os caracteres não numéricos
@@ -269,19 +269,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             
             // Se não contém @, formatar como número de telefone individual
             if (strpos($remoteJid, '@') === false) {
-                // Formatar número automaticamente para padrão Evolution API
-                $remoteJid = format_phone_evolution($phoneNumber);
+                // Formatar número automaticamente para padrão API do WhatsApp
+                $remoteJid = format_phone_whatsapp($phoneNumber);
                 $remoteJid .= '@s.whatsapp.net';
             }
             // Se já contém @g.us (grupo) ou @s.whatsapp.net (individual), usar como está
             error_log("[$debugId] remoteJid:'$remoteJid' | baseUrl:'$baseUrl' | instance:'$instanceName'");
             
             // Não fazemos sleep aqui para não bloquear o request
-            file_put_contents(sys_get_temp_dir() . '/evolution_last_send_' . md5($remoteJid), (string)time());
+            file_put_contents(sys_get_temp_dir() . '/wa_last_send_' . md5($remoteJid), (string)time());
 
-            // Enviar via EvolutionApiV1
+            // Enviar via WhatsAppApi
             $isGroupMsg = strpos($remoteJid, '@g.us') !== false;
-            error_log("[$debugId] SEND via EvolutionApiV1 jid:'$remoteJid' isGroup:" . ($isGroupMsg ? 'sim' : 'nao'));
+            error_log("[$debugId] SEND via WhatsAppApi jid:'$remoteJid' isGroup:" . ($isGroupMsg ? 'sim' : 'nao'));
             
             try {
                 // Escolha da instância para o envio:
@@ -289,9 +289,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 // 2) Caso contrário, usa a instância do usuário logado (a conectada),
                 //    e só cai na instância padrão global se o usuário não tiver nenhuma.
                 // Sempre um WhatsApp DO USUÁRIO (o filtro, o da conversa ou o dele).
+                // WhatsApp escolhido na Nova Conversa vale primeiro (e a conversa abre nele)
+                $postedInstance = trim((string)($_POST['send_instance'] ?? ''));
+                if ($postedInstance !== '' && in_array($postedInstance, $userInstanceNames, true)) {
+                    $chatInstance = $postedInstance;
+                } elseif ($postedInstance !== '') {
+                    throw new Exception('O WhatsApp escolhido não está disponível para você.');
+                }
                 $sendInstance = whatsapp_chat_instance_for_user($currentUserId, $remoteJid, $chatInstance !== '' ? $chatInstance : $instanceFilter);
                 if ($sendInstance !== '') {
-                    $api = new EvolutionApiV1($baseUrl, $apiKey, $sendInstance);
+                    $api = new WhatsAppApi($baseUrl, $apiKey, $sendInstance);
                 } else {
                     $api = whatsapp_get_api_for_user($currentUserId);
                 }
@@ -299,6 +306,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $instanceName = $api->getInstance();
                 $sendOptions = $isGroupMsg ? [] : ['delay' => 1200];
                 $res = $api->sendText($remoteJid, $message, $sendOptions);
+                // Grupo: o número escolhido não está conectado (ex.: número antigo sem
+                // aparelho no GOWA) → tenta pelos outros números do grupo, conectados primeiro
+                if ($isGroupMsg && whatsapp_send_error_is_session($res)) {
+                    $tried = [$api->getInstance()];
+                    foreach (whatsapp_group_send_candidates($currentUserId, $remoteJid) as $altInst) {
+                        if (in_array($altInst, $tried, true) || count($tried) >= 4) {
+                            continue;
+                        }
+                        $tried[] = $altInst;
+                        try {
+                            $altApi = new WhatsAppApi($baseUrl, $apiKey, $altInst);
+                            $altRes = $altApi->sendText($remoteJid, $message, $sendOptions);
+                        } catch (Throwable $altEx) {
+                            error_log("[$debugId] grupo: tentativa por '$altInst' falhou: " . $altEx->getMessage());
+                            continue;
+                        }
+                        $altCode = (int)($altRes['status'] ?? 0);
+                        error_log("[$debugId] grupo: '" . $tried[0] . "' sem conexão, tentou '$altInst' → HTTP $altCode");
+                        if ($altCode === 200 || $altCode === 201) {
+                            $api = $altApi;
+                            $res = $altRes;
+                            $instanceName = $altInst;
+                            break;
+                        }
+                        if (!whatsapp_send_error_is_session($altRes)) {
+                            $res = $altRes; // erro de outro tipo: mostra esse
+                            break;
+                        }
+                    }
+                }
             } catch (Exception $apiEx) {
                 $res = ['status' => 0, 'json' => null, 'body_raw' => $apiEx->getMessage()];
             }
@@ -349,7 +386,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     if (is_array($res['json'] ?? null)) {
                         $sentExternalId = (string)($res['json']['key']['id'] ?? ($res['json']['data']['key']['id'] ?? ''));
                     }
-                    // Lock + checagem: o webhook da Evolution costuma chegar ANTES da
+                    // Lock + checagem: o webhook da API do WhatsApp costuma chegar ANTES da
                     // resposta do envio; sem isso a mensagem era gravada duas vezes.
                     $sentLocked = $sentExternalId !== '' && chat_msg_lock($sentExternalId, 10);
                     try {
@@ -414,25 +451,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                                 ");
                                 $stmtContact->execute([$normalizedJid, $instanceName, $contactName, $isGroup, $timestamp]);
                                 
-                                // Buscar perfil do contato da Evolution API
+                                // Buscar perfil do contato da API do WhatsApp
                                 try {
                                     $profileUrl = $baseUrl . '/chat/fetchProfile/' . urlencode($instanceName);
                                     $profilePayload = json_encode(['number' => $remoteJid]);
                                     
-                                    $ch = curl_init($profileUrl);
-                                    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-                                    curl_setopt($ch, CURLOPT_POST, true);
-                                    curl_setopt($ch, CURLOPT_POSTFIELDS, $profilePayload);
-                                    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                                        'apikey: ' . $apiKey,
-                                        'Content-Type: application/json'
-                                    ]);
-                                    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-                                    curl_setopt($ch, CURLOPT_TIMEOUT, 5);
-                                    
-                                    $profileResponse = curl_exec($ch);
-                                    $profileHttpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                                    curl_close($ch);
+                                    $rawProfile = wa_raw_request('POST', $profileUrl, $profilePayload, 5);
+                                    $profileResponse = $rawProfile['body'];
+                                    $profileHttpCode = $rawProfile['status'];
                                     
                                     if ($profileHttpCode === 200 && $profileResponse) {
                                         $profileData = json_decode($profileResponse, true);
@@ -516,7 +542,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     if ($isGroup) {
                         $error = '❌ Não foi possível enviar para este grupo. Ele pode estar dentro de uma Comunidade do WhatsApp, o que impede o envio via API. Tente remover o grupo da comunidade ou crie um grupo normal (fora de comunidades).';
                     } else {
-                        $error = '❌ WhatsApp desconectado. Reconecte em Configurações → Evolution API.';
+                        $error = '❌ WhatsApp desconectado. Reconecte em Configurações → API do WhatsApp.';
                     }
                 } elseif (strpos($response, 'Connection Closed') !== false) {
                     $error = '❌ Conexão com WhatsApp fechada. Aguarde e tente novamente.';
@@ -537,7 +563,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         if (empty($specialty) || empty($location)) {
             $error = 'Especialidade e localização são obrigatórias.';
         } elseif (empty($baseUrl) || empty($apiKey) || empty($instanceName)) {
-            $error = 'Evolution API não configurada. Configure em Configurações > Evolution API.';
+            $error = 'API do WhatsApp não configurada. Configure em Configurações > API do WhatsApp.';
         } else {
             // Gerar número sequencial do grupo
             try {
@@ -560,7 +586,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             $payload = json_encode([
                 'subject' => $groupName,
                 'description' => 'Grupo criado pelo sistema MultiLife',
-                'participants' => ['5517991253062']
+                // API oficial: ninguém é adicionado na criação (só por link de convite)
+                'participants' => wa_groups_is_cloud() ? [] : ['5517991253062']
             ]);
             
             
@@ -572,28 +599,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             
             for ($attempt = 1; $attempt <= $maxRetries; $attempt++) {
                 
-                $ch = curl_init();
-                curl_setopt_array($ch, [
-                    CURLOPT_URL => $url,
-                    CURLOPT_RETURNTRANSFER => true,
-                    CURLOPT_ENCODING => "",
-                    CURLOPT_MAXREDIRS => 10,
-                    CURLOPT_TIMEOUT => 30,
-                    CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
-                    CURLOPT_CUSTOMREQUEST => "POST",
-                    CURLOPT_POSTFIELDS => $payload,
-                    CURLOPT_HTTPHEADER => [
-                        "Content-Type: application/json",
-                        "apikey: " . $apiKey
-                    ],
-                    CURLOPT_SSL_VERIFYPEER => false,
-                    CURLOPT_SSL_VERIFYHOST => false
-                ]);
-                
-                $response = curl_exec($ch);
-                $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                $curlError = curl_error($ch);
-                curl_close($ch);
+                $rawCreate = wa_raw_request('POST', $url, $payload, 60);
+                $response = $rawCreate['body'];
+                $httpCode = $rawCreate['status'];
+                $curlError = $rawCreate['error'];
                 
                 
                 // Se sucesso ou erro que não seja 1006, parar tentativas
@@ -608,7 +617,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $responseArr = json_decode($response, true);
                 $msgs = $responseArr['response']['message'] ?? [];
                 $isRetryable = false;
-                foreach ($msgs as $m) {
+                foreach ((array)$msgs as $m) {
                     if (strpos((string)$m, 'Error creating group') !== false || strpos((string)$m, 'Connection Closed') !== false) {
                         $isRetryable = true;
                         break;
@@ -641,11 +650,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         // Também salvar na tabela whatsapp_groups para captação
                         try {
                             $stmtWg = db()->prepare(
-                                'INSERT INTO whatsapp_groups (name, evolution_group_jid, contacts_count, specialty, state, status) VALUES (:n, :jid, 1, :sp, :st, \'active\') ON DUPLICATE KEY UPDATE name = VALUES(name), specialty = VALUES(specialty), state = VALUES(state)'
+                                'INSERT INTO whatsapp_groups (name, evolution_group_jid, instance_name, contacts_count, specialty, state, status) VALUES (:n, :jid, :inst, 1, :sp, :st, \'active\') ON DUPLICATE KEY UPDATE name = VALUES(name), specialty = VALUES(specialty), state = VALUES(state)'
                             );
                             $stmtWg->execute([
                                 'n' => $groupName,
                                 'jid' => $groupJid,
+                                // número da integração dos grupos (o roteador cria o grupo nele)
+                                'inst' => function_exists('wa_groups_instance_for') ? wa_groups_instance_for((string)$instanceName) : $instanceName,
                                 'sp' => $specialty,
                                 'st' => $location,
                             ]);
@@ -656,28 +667,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         audit_log('create', 'chat_groups', $groupJid, null, ['group_name' => $groupName, 'specialty' => $specialty, 'region' => $location]);
                         
                         // Configurar grupo para apenas admins enviarem mensagens
-                        try {
+                        if (wa_provider_can('group_announcement')) {
                             $settingsUrl = $baseUrl . '/group/updateSetting/' . urlencode($instanceName);
-                            $settingsPayload = json_encode(['groupJid' => $groupJid, 'action' => 'announcement']);
-                            $chSettings = curl_init();
-                            curl_setopt_array($chSettings, [
-                                CURLOPT_URL => $settingsUrl,
-                                CURLOPT_RETURNTRANSFER => true,
-                                CURLOPT_TIMEOUT => 15,
-                                CURLOPT_CUSTOMREQUEST => "PUT",
-                                CURLOPT_POSTFIELDS => $settingsPayload,
-                                CURLOPT_HTTPHEADER => ["Content-Type: application/json", "apikey: " . $apiKey],
-                                CURLOPT_SSL_VERIFYPEER => false,
-                            ]);
-                            curl_exec($chSettings);
-                            curl_close($chSettings);
-                        } catch (Exception $e) {}
+                            wa_raw_request('POST', $settingsUrl, ['groupJid' => $groupJid, 'action' => 'announcement'], 15);
+                        }
                         
-                        $success = '✅ Grupo criado com sucesso: ' . $groupName . '. Apenas admins podem enviar mensagens.';
+                        $success = wa_provider_can('group_announcement')
+                            ? '✅ Grupo criado com sucesso: ' . $groupName . '. Apenas admins podem enviar mensagens.'
+                            : '✅ Grupo criado na API oficial: ' . $groupName . '. Para colocar pessoas, use "Gerenciar grupo" → Convidar (a pessoa entra pelo link; máximo ' . WA_CLOUD_GROUP_MAX_PARTICIPANTS . ' participantes).';
                         $debugConsole[] = 'console.log("✅ GRUPO CRIADO - Nome: ' . addslashes($groupName) . ' | JID: ' . addslashes($groupJid) . '")';
                     } catch (Exception $e) {
                         error_log("Erro ao salvar grupo no banco: " . $e->getMessage());
-                        $error = 'Grupo criado na Evolution API, mas erro ao salvar no banco: ' . $e->getMessage();
+                        $error = 'Grupo criado na API do WhatsApp, mas erro ao salvar no banco: ' . $e->getMessage();
                         $debugConsole[] = 'console.error("❌ ERRO AO SALVAR NO BANCO: ' . addslashes($e->getMessage()) . '")';
                     }
                 } else {
@@ -692,9 +693,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $isConnClosed = strpos($response . $curlError, 'Connection Closed') !== false
                               || strpos($response . $curlError, 'connection') !== false;
                 if ($httpCode === 0 || $curlError) {
-                    $error = '❌ Sem resposta da Evolution API. Verifique se o servidor ' . $baseUrl . ' está acessível.';
+                    $error = '❌ Sem resposta da API do WhatsApp. Verifique se o servidor ' . $baseUrl . ' está acessível.';
                 } elseif ($isConnClosed) {
-                    $error = '❌ A conexão WhatsApp caiu (Connection Closed). Acesse o painel da Evolution API → instância multilife → Reconnect / QR Code para reconectar, depois tente novamente.';
+                    $error = '❌ A conexão WhatsApp caiu (Connection Closed). Acesse o painel da API do WhatsApp → instância multilife → Reconnect / QR Code para reconectar, depois tente novamente.';
                 } else {
                     $error = '❌ Erro ao criar grupo. HTTP ' . $httpCode . ': ' . substr((string)$rawMsgs ?: $response, 0, 300);
                 }
@@ -1023,7 +1024,8 @@ if (!empty($selectedChat) && !$chatListOnly) {
                 mentioned_jids as mentionedJids,
                 sender_name as senderName,
                 participant_jid as participantJid,
-                external_message_id as externalMessageId
+                external_message_id as externalMessageId" . (chat_send_error_column() ? ",
+                send_error as sendError" : '') . "
             FROM chat_messages
             WHERE remote_jid = ?" . $msgInstSql . "
             ORDER BY message_timestamp ASC
@@ -1193,14 +1195,14 @@ try {
     error_log("Erro ao buscar contatos: " . $e->getMessage());
 }
 
-// DESABILITADO: API Evolution não retorna mensagens corretas
+// DESABILITADO: API API do WhatsApp não retorna mensagens corretas
 // A API retorna sempre as mesmas mensagens antigas de canais, independente do filtro
 // Até que a API seja corrigida ou sincronizada, mensagens não serão carregadas
 $isPrivateChat = !empty($selectedChat) && strpos($selectedChat, '@g.us') === false;
 if (false && $isPrivateChat && !empty($baseUrl) && !empty($apiKey) && !empty($instanceName)) {
     try {
         // Preparar payload da requisição
-        // NOTA: A API Evolution IGNORA o filtro remoteJid, então buscamos mais mensagens
+        // NOTA: A API API do WhatsApp IGNORA o filtro remoteJid, então buscamos mais mensagens
         // e filtramos no PHP depois para garantir que pegamos as corretas
         $requestPayload = [
             'limit' => 100  // Buscar 100 mensagens para ter certeza de pegar as do chat correto
@@ -1228,24 +1230,10 @@ if (false && $isPrivateChat && !empty($baseUrl) && !empty($apiKey) && !empty($in
         error_log("Payload: " . $requestJson);
         
         // Usar endpoint /chat/findMessages com POST e ordenação
-        $ch = curl_init($baseUrl . '/chat/findMessages/' . urlencode($instanceName));
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            'apikey: ' . $apiKey,
-            'Content-Type: application/json',
-            'Cache-Control: no-cache, no-store, must-revalidate',
-            'Pragma: no-cache'
-        ]);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 15);
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $requestJson);
-        curl_setopt($ch, CURLOPT_FRESH_CONNECT, true);
-        
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $curlError = curl_error($ch);
-        curl_close($ch);
+        $rawFind = wa_raw_request('POST', $baseUrl . '/chat/findMessages/' . urlencode($instanceName), $requestJson, 15);
+        $response = $rawFind['body'];
+        $httpCode = $rawFind['status'];
+        $curlError = $rawFind['error'];
         
         // Log da resposta
         $debugLogs[] = "HTTP Code: " . $httpCode;
@@ -1304,19 +1292,9 @@ if (false && $isPrivateChat && !empty($baseUrl) && !empty($apiKey) && !empty($in
                 if (!strpos($selectedChat, '@g.us')) {
                     try {
                         $number = str_replace('@s.whatsapp.net', '', $selectedChat);
-                        $chProfile = curl_init($baseUrl . '/chat/fetchProfile/' . urlencode($instanceName) . '?number=' . urlencode($number));
-                        curl_setopt($chProfile, CURLOPT_RETURNTRANSFER, true);
-                        curl_setopt($chProfile, CURLOPT_HTTPHEADER, [
-                            'apikey: ' . $apiKey,
-                            'Cache-Control: no-cache'
-                        ]);
-                        curl_setopt($chProfile, CURLOPT_SSL_VERIFYPEER, false);
-                        curl_setopt($chProfile, CURLOPT_TIMEOUT, 5);
-                        curl_setopt($chProfile, CURLOPT_FRESH_CONNECT, true);
-                        
-                        $profileResponse = curl_exec($chProfile);
-                        $profileHttpCode = curl_getinfo($chProfile, CURLINFO_HTTP_CODE);
-                        curl_close($chProfile);
+                        $rawProf = wa_raw_request('GET', $baseUrl . '/chat/fetchProfile/' . urlencode($instanceName) . '?number=' . urlencode($number), null, 5);
+                        $profileResponse = $rawProf['body'];
+                        $profileHttpCode = $rawProf['status'];
                         
                         if ($profileHttpCode === 200) {
                             $profileData = json_decode($profileResponse, true);
@@ -1362,7 +1340,31 @@ echo '</div>';
 echo '<div style="flex:1;overflow-y:auto;padding:20px">';
 echo '<form method="post" action="/chat_web.php" id="newChatForm">';
 echo '<input type="hidden" name="action" value="send_message">';
-echo '<div style="display:flex;gap:8px;margin-bottom:20px;border-bottom:1px solid #e0e0e0">';
+// De qual WhatsApp enviar: o usuário escolhe (nunca o sistema por conta própria)
+$newChatDefault = $chatInstance !== '' ? $chatInstance : ($instanceFilter !== '' ? $instanceFilter : (string)($userInstance['instance_name'] ?? ''));
+$newChatOptions = [];
+foreach ($availableInstances as $inst) {
+    $n = (string)($inst['instance_name'] ?? '');
+    if ($n === '') {
+        continue;
+    }
+    $connected = in_array(strtolower((string)($inst['connection_status'] ?? '')), ['connected', 'open'], true);
+    $newChatOptions[$n] = ($instanceLabels[$n] ?? $n) . ($connected ? '' : ' (desconectado)');
+}
+if (count($newChatOptions) > 1) {
+    echo '<label style="display:block;margin-bottom:8px;font-weight:600;color:#111b21">Enviar pelo WhatsApp:</label>';
+    echo '<select name="send_instance" required style="width:100%;padding:12px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:16px">';
+    echo '<option value="">-- Escolha o WhatsApp --</option>';
+    foreach ($newChatOptions as $n => $label) {
+        echo '<option value="' . h($n) . '"' . ($n === $newChatDefault ? ' selected' : '') . '>' . h($label) . '</option>';
+    }
+    echo '</select>';
+} elseif (count($newChatOptions) === 1) {
+    $only = (string)array_key_first($newChatOptions);
+    echo '<input type="hidden" name="send_instance" value="' . h($only) . '">';
+    echo '<div style="margin-bottom:16px;font-size:13px;color:#667781">Enviar pelo WhatsApp: <strong>' . h($newChatOptions[$only]) . '</strong></div>';
+}
+echo '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px;border-bottom:1px solid #e0e0e0">';
 echo '<button type="button" onclick="switchTab(\'professionals\')" id="tabProfessionals" style="padding:12px 16px;background:none;border:none;border-bottom:2px solid #00a884;color:#00a884;font-weight:600;cursor:pointer">Profissionais</button>';
 echo '<button type="button" onclick="switchTab(\'patients\')" id="tabPatients" style="padding:12px 16px;background:none;border:none;border-bottom:2px solid transparent;color:#54656f;cursor:pointer">Pacientes</button>';
 echo '<button type="button" onclick="switchTab(\'manual\')" id="tabManual" style="padding:12px 16px;background:none;border:none;border-bottom:2px solid transparent;color:#54656f;cursor:pointer">Número Manual</button>';
@@ -2091,7 +2093,7 @@ echo '</script>';
 // DEBUG: Exibir logs na tela
 if (!empty($debugLogs)) {
     echo '<div style="background:#fff3cd;border:1px solid #ffc107;padding:15px;margin:15px;border-radius:5px;font-family:monospace;font-size:12px;max-height:300px;overflow-y:auto;">';
-    echo '<strong style="color:#856404;display:block;margin-bottom:10px;">🔍 DEBUG - Resposta da API Evolution:</strong>';
+    echo '<strong style="color:#856404;display:block;margin-bottom:10px;">🔍 DEBUG - Resposta da API API do WhatsApp:</strong>';
     foreach ($debugLogs as $log) {
         echo '<div style="margin:5px 0;padding:5px;background:#fff;border-left:3px solid #ffc107;">' . htmlspecialchars($log) . '</div>';
     }
@@ -2154,6 +2156,9 @@ echo '.whatsapp-message.in{justify-content:flex-start}';
 echo '.whatsapp-message-bubble{max-width:65%;padding:8px 12px;border-radius:8px;position:relative}';
 echo '.whatsapp-message.out .whatsapp-message-bubble{background:#d9fdd3;border-bottom-right-radius:0}';
 echo '.whatsapp-message.in .whatsapp-message-bubble{background:#fff;border-bottom-left-radius:0;box-shadow:0 1px 0.5px rgba(0,0,0,.13)}';
+echo '.whatsapp-system-msg{text-align:center;margin:8px 0}.whatsapp-system-msg span{display:inline-block;background:#fff3c4;color:#54656f;font-size:12px;padding:4px 12px;border-radius:8px;max-width:90%}';
+echo '.whatsapp-send-error{margin-top:4px;font-size:11.5px;line-height:1.35;color:#b91c1c;background:#fee2e2;border-radius:6px;padding:4px 6px}';
+echo '.whatsapp-window-bar{font-size:12.5px;line-height:1.4;padding:6px 12px;border-top:1px solid #e9edef}.wa-win-open{background:#f0fdf4;color:#166534}.wa-win-closed{background:#fff7ed;color:#9a3412}';
 echo '.whatsapp-message-text{font-size:14px;color:#111b21;line-height:1.5;word-wrap:break-word}';
 // Formatação do WhatsApp e botão de download de mídia
 echo '.whatsapp-message-text code.wa-code,.whatsapp-message-text code.wa-code-block{font-family:Consolas,Menlo,monospace;font-size:13px;background:rgba(0,0,0,.06);padding:1px 4px;border-radius:4px}';
@@ -2238,6 +2243,70 @@ echo '.whatsapp-sync-btn:hover{background:hsl(var(--primary-dark))}';
 echo '.whatsapp-sync-btn:disabled{background:#d1d7db;cursor:not-allowed}';
 echo '@keyframes rotate{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}';
 echo '.rotating{animation:rotate 1s linear infinite}';
+echo '.wa-mobile-back{display:none}';
+// Tablet: lista + conversa lado a lado; detalhes abrem como gaveta à direita
+echo '@media(min-width:761px) and (max-width:980px){'
+    . '#waTopBar{flex-wrap:nowrap !important;overflow-x:auto;scrollbar-width:none}'
+    . '#waTopBar h2{display:none}'
+    . '#waTopBar>button,#waTopBar>a{flex:0 0 auto;white-space:nowrap}'
+    . '.whatsapp-header{display:none}'
+    . '.whatsapp-container{height:calc(100dvh - 140px - env(safe-area-inset-top))}'
+    . '.whatsapp-sidebar{width:300px;flex:0 0 auto}'
+    . '.whatsapp-main{min-width:0}'
+    . '.whatsapp-info-panel{display:none}'
+    . '.whatsapp-container.info-open-m .whatsapp-info-panel{display:flex;position:fixed;top:calc(56px + env(safe-area-inset-top));right:0;bottom:0;width:min(380px,90vw);z-index:9980;box-shadow:-10px 0 40px rgba(0,0,0,.2)}'
+    . '.whatsapp-message-bubble{max-width:80%}'
+    . '}';
+// Celular: uma coluna por vez (lista OU conversa), detalhes por cima da conversa
+echo '@media(max-width:760px){'
+    . 'main.wrap{padding:calc(56px + env(safe-area-inset-top)) 0 0 !important}'
+    . '#waTopBar{padding:8px 10px !important;gap:6px !important;flex-wrap:nowrap !important;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}'
+    . '#waTopBar::-webkit-scrollbar{display:none}'
+    . '#waTopBar h2{display:none}'
+    . '#waTopBar>button,#waTopBar>a{padding:8px 12px !important;font-size:13px !important;flex:0 0 auto;white-space:nowrap;border-radius:18px !important;gap:6px !important}'
+    . '#waTopBar svg{width:16px;height:16px}'
+    . '.whatsapp-container{height:calc(100dvh - 108px - env(safe-area-inset-top));position:relative}'
+    . '.whatsapp-container.has-chat{height:calc(100dvh - 56px - env(safe-area-inset-top))}'
+    . '#waTopBar.wa-topbar-chat{display:none !important}'
+    . '.whatsapp-sidebar{width:100%;border-right:0}'
+    . '.whatsapp-main{display:none;min-width:0}'
+    . '.whatsapp-container.has-chat .whatsapp-sidebar{display:none}'
+    . '.whatsapp-container.has-chat .whatsapp-main{display:flex}'
+    . '.whatsapp-header{display:none}'
+    . '.whatsapp-tab{padding:12px 10px}'
+    . '.whatsapp-chat-item{padding:10px 12px}'
+    . '.whatsapp-chat-header{padding:6px 6px;position:relative;gap:4px}'
+    . '.wa-source-tag{display:none}'
+    . '.wa-mobile-back{display:flex;align-items:center;justify-content:center;width:36px;height:40px;color:#54656f;flex:0 0 auto;text-decoration:none;border-radius:50%}'
+    . '.wa-mobile-back:active{background:#f0f2f5}'
+    . '.whatsapp-chat-header-info{gap:8px;min-width:0;flex:1}'
+    . '.whatsapp-chat-header-info .whatsapp-chat-avatar{width:38px;height:38px;font-size:14px}'
+    . '.whatsapp-chat-header-info>div:last-child{min-width:0}'
+    . '.whatsapp-chat-header-info>div:last-child>div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}'
+    . '.whatsapp-chat-header-actions{gap:0;flex:0 0 auto}'
+    . '.whatsapp-action-btn{width:36px;height:40px}'
+    . '.whatsapp-action-btn svg{width:21px;height:21px}'
+    . '.whatsapp-messages{padding:12px 10px}'
+    . '.whatsapp-message-bubble{max-width:85%}'
+    . '.whatsapp-input-area{padding:8px;gap:6px;padding-bottom:calc(8px + env(safe-area-inset-bottom))}'
+    . '.whatsapp-input{font-size:16px}'
+    . '.whatsapp-send-btn{width:44px;height:44px;flex:0 0 auto}'
+    // Composer em 2 linhas: [anexos + assinatura/demanda] e [campo + respostas rápidas + enviar]
+    . '#sendMessageForm{gap:6px !important;align-items:center !important}'
+    . '.wa-attach{order:-2;gap:0 !important}'
+    . '.wa-attach .whatsapp-action-btn{width:38px;height:38px}'
+    . '.wa-composer-tools{order:-1;width:auto;flex:1 1 auto;min-width:0;justify-content:flex-end}'
+    . '.wa-composer-tools select{max-width:100%;flex:1 1 140px}'
+    . '#sendMessageForm>div[style*="flex:1"]{flex:1 1 calc(100% - 100px) !important;min-width:0}'
+    . '#chatMessageInput{background:#f0f2f5;border-radius:20px;padding:10px 14px;min-height:44px}'
+    . '.whatsapp-info-panel{display:none}'
+    . '.whatsapp-container.info-open-m .whatsapp-info-panel{display:flex;position:fixed;top:calc(56px + env(safe-area-inset-top));left:0;right:0;bottom:0;width:100%;z-index:9980;border-left:0;padding-bottom:env(safe-area-inset-bottom)}'
+    . '.whatsapp-info-header{position:sticky;top:0;z-index:2}'
+    . '.whatsapp-empty svg{width:200px;height:200px}'
+    . '.whatsapp-empty h2{font-size:24px}'
+    . '.whatsapp-dropdown{max-width:calc(100vw - 16px)}'
+    . '.quick-replies-dropdown{max-height:45vh}'
+    . '}';
 echo '</style>';
 
 // Exibir logs de debug no topo da página
@@ -2250,9 +2319,9 @@ if (!empty($debugLogs)) {
     echo '</div>';
 }
 
-echo '<div style="padding:12px 16px;background:#ffffff;border-bottom:1px solid #d1d7db;display:flex;gap:10px;align-items:center;flex-wrap:wrap">';
+echo '<div id="waTopBar"' . (!empty($selectedChat) ? ' class="wa-topbar-chat"' : '') . ' style="padding:12px 16px;background:#ffffff;border-bottom:1px solid #d1d7db;display:flex;gap:10px;align-items:center;flex-wrap:wrap">';
 echo '<h2 style="margin:0;flex:1;font-size:18px;color:#111b21">Chat WhatsApp</h2>';
-echo '<button onclick="syncEvolution()" id="syncBtn" class="whatsapp-sync-btn">';
+echo '<button onclick="syncWhatsAppGroups()" id="syncBtn" class="whatsapp-sync-btn">';
 echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" id="syncIcon"><path d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/></svg>';
 echo 'Sincronizar';
 echo '</button>';
@@ -2268,13 +2337,13 @@ echo '<a href="/chat_groups.php" style="padding:10px 18px;background:#fff;color:
 echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/><line x1="12" y1="9" x2="12" y2="15"/><line x1="9" y1="12" x2="15" y2="12"/></svg>';
 echo 'Gerenciar Grupos';
 echo '</a>';
-echo '<a href="/evolution_qrcode.php" style="padding:10px 18px;background:#fff;color:#54656f;border:1px solid #d1d7db;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px;text-decoration:none;transition:all .2s">';
+echo '<a href="/whatsapp_qrcode.php" style="padding:10px 18px;background:#fff;color:#54656f;border:1px solid #d1d7db;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px;text-decoration:none;transition:all .2s">';
 echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>';
 echo 'QR Code';
 echo '</a>';
 echo '</div>';
 
-echo '<div class="whatsapp-container" id="whatsappContainer">';
+echo '<div class="whatsapp-container' . (!empty($selectedChat) ? ' has-chat' : '') . '" id="whatsappContainer">';
 // Aplica já a preferência "painel de detalhes oculto" (evita o painel piscar)
 echo '<script>try{if(localStorage.getItem("chatInfoPanelHidden")==="1"){document.getElementById("whatsappContainer").classList.add("info-hidden");}}catch(e){}</script>';
 
@@ -2488,9 +2557,13 @@ if ($chatType === 'grupos') {
         $stmtWaitCount->execute($waitParams);
         $waitTotal = (int)$stmtWaitCount->fetchColumn();
 
+        // WhatsApp que enviou a captação: o do disparo; disparos antigos (sem a coluna
+        // preenchida) usam o WhatsApp registrado no grupo.
+        $dispatchInstSql = demand_dispatch_ensure_log_instance_column()
+            ? "COALESCE(NULLIF(dl.instance_name, ''), wg.instance_name)" : 'wg.instance_name';
         $stmtWait = db()->prepare("
             SELECT dip.*, d.title as demand_title, d.id as demand_id, d.specialty,
-                   dl.id as dispatch_id, wg.name as group_name
+                   dl.id as dispatch_id, wg.name as group_name, $dispatchInstSql AS dispatch_instance
             FROM demand_interested_professionals dip
             INNER JOIN demands d ON d.id = dip.demand_id
             LEFT JOIN demand_dispatch_logs dl ON dl.id = dip.dispatch_log_id
@@ -2516,7 +2589,8 @@ if ($chatType === 'grupos') {
         // Agrupar por grupo primeiro, depois por demanda
         $byGroup = [];
         foreach ($waitingPros as $wp) {
-            $groupKey = $wp['group_name'] ?? 'Sem grupo';
+            // Captação da API oficial vai direto no privado (disparo sem grupo)
+            $groupKey = $wp['group_name'] ?? (!empty($wp['dispatch_id']) ? 'Enviada direto no privado (API oficial)' : 'Sem grupo');
             $demandKey = $wp['demand_id'];
             $byGroup[$groupKey][$demandKey][] = $wp;
         }
@@ -2583,13 +2657,19 @@ if ($chatType === 'grupos') {
                             $proJid = '';
                         }
                     }
-                    $linkHref = $proJid !== '' ? '/chat_web.php?chat=' . urlencode($proJid) . '&type=all' . $instanceQS . $attendantQS : '#';
+                    // Abre a conversa pelo WhatsApp que enviou a captação (se for um dos do usuário)
+                    $proInst = (string)($pro['dispatch_instance'] ?? '');
+                    $proCiQS = ($proInst !== '' && in_array($proInst, $userInstanceNames, true)) ? '&ci=' . rawurlencode($proInst) : '';
+                    $linkHref = $proJid !== '' ? '/chat_web.php?chat=' . urlencode($proJid) . '&type=all' . $instanceQS . $attendantQS . $proCiQS : '#';
                     
-                    echo '<a href="' . $linkHref . '" class="whatsapp-chat-item">';
+                    echo '<a href="' . h($linkHref) . '" class="whatsapp-chat-item">';
                     echo '<div class="whatsapp-chat-avatar" style="background:#e8f5e9;color:#2e7d32;font-size:18px;display:flex;align-items:center;justify-content:center">' . $proEmoji . '</div>';
                     echo '<div class="whatsapp-chat-info">';
                     echo '<div class="whatsapp-chat-name">' . h($proName) . '</div>';
                     echo '<div class="whatsapp-chat-preview" style="font-size:12px;color:#667781">Reagiu em ' . h($proDate) . '</div>';
+                    if ($proInst !== '') {
+                        echo '<div class="whatsapp-chat-instance">📱 ' . h($instanceLabels[$proInst] ?? $proInst) . ($proCiQS === '' ? ' (não é um WhatsApp seu)' : '') . '</div>';
+                    }
                     echo '</div>';
                     echo '</a>';
                 }
@@ -2783,7 +2863,7 @@ if ($chatType === 'grupos') {
         echo '<div style="padding:40px 20px;text-align:center;color:#667781">';
         echo '<p>Nenhuma conversa encontrada.</p>';
         if (empty($baseUrl) || empty($apiKey)) {
-            echo '<p style="margin-top:12px;font-size:13px">Configure as credenciais da Evolution API em Configurações.</p>';
+            echo '<p style="margin-top:12px;font-size:13px">Configure as credenciais da API do WhatsApp em Configurações.</p>';
         }
         echo '</div>';
     }
@@ -2888,7 +2968,14 @@ if (empty($selectedChat)) {
     echo '<div class="whatsapp-chat-header">';
     echo '<div class="whatsapp-chat-header-info">';
     // Indicador de fonte de dados
-    echo '<div style="position:absolute;top:4px;right:4px;font-size:9px;color:#00a884;background:#e7f8f4;padding:2px 6px;border-radius:4px;font-weight:600">EVOLUTION API</div>';
+    echo '<div class="wa-source-tag" style="position:absolute;top:4px;right:4px;font-size:9px;color:#00a884;background:#e7f8f4;padding:2px 6px;border-radius:4px;font-weight:600">WHATSAPP</div>';
+    // Voltar para a lista de conversas (só aparece no celular, onde a tela mostra uma coisa por vez)
+    $backParams = [];
+    if (!empty($chatType)) { $backParams['type'] = (string)$chatType; }
+    if ($instanceFilter !== '') { $backParams['instance'] = (string)$instanceFilter; }
+    if ($attendantFilter > 0) { $backParams['attendant'] = (int)$attendantFilter; }
+    $backHref = '/chat_web.php' . ($backParams ? ('?' . http_build_query($backParams)) : '');
+    echo '<a class="wa-mobile-back" href="' . h($backHref) . '" aria-label="Voltar para as conversas" title="Voltar"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></a>';
     $initials = strtoupper(substr($chatName, 0, 2));
     if (!empty($profilePic)) {
         echo '<div class="whatsapp-chat-avatar" style="background-image:url(' . h($profilePic) . ');background-size:cover;background-position:center"></div>';
@@ -3000,15 +3087,17 @@ if (empty($selectedChat)) {
             $senderName = $msg['senderName'] ?? '';
             $msgReactions = $msg['reactions'] ?? [];
             
-            // Converter URL relativa para absoluta
-            if (!empty($mediaUrl) && $mediaUrl[0] === '/' && strpos($mediaUrl, 'http') !== 0) {
-                $protocol = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-                $host = $_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? 'localhost';
-                $mediaUrl = $protocol . '://' . $host . $mediaUrl;
-            }
+            // URL da mídia fica RELATIVA ("/uploads/..."): o navegador usa o protocolo e o
+            // domínio da tela. Montar "http://host/..." quebrava as imagens quando o PHP fica
+            // atrás do proxy da hospedagem (ele acha que é http e a página é https).
             
             // Mesma chave usada pelo polling (external_message_id ou "row-<id>") para não duplicar
             $domMsgKey = !empty($msg['externalMessageId']) ? (string)$msg['externalMessageId'] : (!empty($msg['id']) ? 'row-' . (int)$msg['id'] : '');
+            // Aviso do próprio WhatsApp no grupo (entrou/saiu pelo link): centralizado, sem balão
+            if ($messageType === 'system') {
+                echo '<div class="whatsapp-system-msg"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . '><span>' . h((string)$messageText) . ($timestamp !== '' ? ' · ' . h($timestamp) : '') . '</span></div>';
+                continue;
+            }
             echo '<div class="whatsapp-message ' . $messageClass . '"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . '>';
             echo '<div class="whatsapp-message-bubble">';
             
@@ -3222,6 +3311,10 @@ if (empty($selectedChat)) {
             }
             
             echo '<div class="whatsapp-message-time">' . h($timestamp) . '</div>';
+            // API oficial: a Meta avisou que não entregou (ex.: fora das 24 h, número sem WhatsApp)
+            if ($isFromMe && !empty($msg['sendError'])) {
+                echo '<div class="whatsapp-send-error">⚠️ Não entregue: ' . h((string)$msg['sendError']) . '</div>';
+            }
             echo '</div>';
             echo '</div>';
         }
@@ -3237,6 +3330,16 @@ if (empty($selectedChat)) {
     //     echo '</script>';
     // }
     
+    // API oficial: janela de 24 h da conversa privada (mensagem livre x modelo aprovado)
+    if (wa_provider_in_use('cloud') && strpos($selectedChat, '@g.us') === false && wa_cloud_instance($instanceName) !== null) {
+        $winLeft = wa_cloud_window_remaining($instanceName, $selectedChat);
+        if ($winLeft > WA_CLOUD_WINDOW_MARGIN) {
+            echo '<div class="whatsapp-window-bar wa-win-open">🟢 Conversa aberta pela API oficial até ' . h(date('d/m H:i', time() + $winLeft)) . ' (24 h depois da última mensagem do contato).</div>';
+        } else {
+            echo '<div class="whatsapp-window-bar wa-win-closed">🟠 Fora da janela de 24 h: o texto sai pelo modelo de aviso aprovado; arquivos e áudios só depois que a pessoa responder.</div>';
+        }
+    }
+
     // Formulário de envio
     echo '<div class="whatsapp-input-area">';
     echo '<form method="post" action="' . h('/chat_web.php?chat=' . urlencode($selectedChat) . $chatFilterQS) . '" style="display:flex;gap:8px;align-items:flex-end;width:100%" id="sendMessageForm">';
@@ -3244,52 +3347,91 @@ if (empty($selectedChat)) {
     echo '<input type="hidden" name="phone_number" value="' . h($selectedChat) . '">';
     
     // Botões de anexo de mídia
-    echo '<div style="display:flex;gap:4px;align-items:center">';
+    echo '<div class="wa-attach" style="display:flex;gap:4px;align-items:center">';
     
     // Botão de áudio (gravação direta)
     echo '<script>
-var _rec=null,_chunks=[];
+var _rec=null,_recTimer=null,_recTick=null,_recStarting=false;
+// Limite de segurança de uma gravação: 30 min (a 32 kbps dá ~7 MB; o envio aceita até 10 MB)
+var REC_MAX_MS=30*60*1000;
+function recFmt(ms){var s=Math.floor(ms/1000);return Math.floor(s/60)+":"+("0"+(s%60)).slice(-2);}
+function recStopUi(){
+  if(_recTimer){clearTimeout(_recTimer);_recTimer=null;}
+  if(_recTick){clearInterval(_recTick);_recTick=null;}
+  var b=document.getElementById("audioRecordBtn");if(b){b.style.background="";b.style.color="";}
+  var ind=document.getElementById("recInd");if(ind)ind.remove();
+}
+// Áudio enviado: mostra na conversa sem recarregar a página (recarregar cortava
+// uma gravação nova que já tivesse começado)
+function recShowSent(){
+  if(typeof checkForNewMessages==="function"){checkForNewMessages();setTimeout(checkForNewMessages,2500);return;}
+  if(!(_rec&&_rec.state==="recording"))location.reload();
+}
 function toggleRec(){
   if(_rec&&_rec.state==="recording"){
     _rec.stop();
-    document.getElementById("audioRecordBtn").style.background="";
-    document.getElementById("audioRecordBtn").style.color="";
-    var ind=document.getElementById("recInd");if(ind)ind.remove();
+    recStopUi();
   } else {
+    if(_recStarting)return;
+    _recStarting=true;
     if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){alert("Navegador não suporta gravação");return;}
     navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
-      _rec=new MediaRecorder(stream);_chunks=[];
-      _rec.ondataavailable=function(e){_chunks.push(e.data);};
-      _rec.onstop=function(){
+      _recStarting=false;
+      // 32 kbps (qualidade de nota de voz): o padrão do navegador (~128 kbps) deixava o
+      // arquivo 4x maior e áudios de poucos segundos já passavam do limite do servidor
+      var recOpts={audioBitsPerSecond:32000};
+      try{if(window.MediaRecorder&&MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported("audio/webm;codecs=opus")){recOpts.mimeType="audio/webm;codecs=opus";}}catch(e){}
+      var rec;
+      try{rec=new MediaRecorder(stream,recOpts);}catch(e){rec=new MediaRecorder(stream);}
+      _rec=rec;
+      // Pedaços desta gravação (cada gravação tem os seus: uma nova não mistura com a anterior)
+      var chunks=[];
+      rec.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data);};
+      rec.onstop=function(){
         stream.getTracks().forEach(function(t){t.stop();});
-        var blob=new Blob(_chunks,{type:"audio/webm"});
-        var reader=new FileReader();
-        reader.onloadend=function(){
-          var base64=reader.result.split(",")[1];
-          var chatId=window.chatId||new URLSearchParams(window.location.search).get("chat")||"";
-          if(!chatId){alert("Selecione um chat primeiro");return;}
-          var fd=new FormData();
-          fd.append("remote_jid",chatId);
-          fd.append("media_type","audio");
-          fd.append("audio_base64",base64);
-          fd.append("file_name","audio.webm");
-          fd.append("instance",(typeof chatCurrentInstance==="function"?chatCurrentInstance():""));
-          fetch("/chat_send_media.php",{method:"POST",body:fd})
-          .then(function(r){return r.json();})
-          .then(function(d){if(d.success)location.reload();else alert("Erro: "+(d.error||"falha"));})
-          .catch(function(e){alert("Erro: "+e.message);});
-        };
-        reader.readAsDataURL(blob);
+        var blob=new Blob(chunks,{type:"audio/webm"});
+        if(!blob.size){return;}
+        var chatId=window.chatId||new URLSearchParams(window.location.search).get("chat")||"";
+        if(!chatId){alert("Selecione um chat primeiro");return;}
+        // Vai como ARQUIVO (antes ia como texto base64 num campo do formulário, e o
+        // servidor recusa campo de texto grande: áudio longo voltava uma página de erro)
+        var fd=new FormData();
+        fd.append("remote_jid",chatId);
+        fd.append("media_type","audio");
+        fd.append("media",blob,"audio.webm");
+        fd.append("instance",(typeof chatCurrentInstance==="function"?chatCurrentInstance():""));
+        var sending=document.createElement("div");sending.id="recSending";
+        sending.style.cssText="position:fixed;bottom:80px;right:20px;background:#00a884;color:white;padding:12px 20px;border-radius:24px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.3);z-index:1000";
+        sending.textContent="Enviando áudio...";
+        document.body.appendChild(sending);
+        fetch("/chat_send_media.php",{method:"POST",body:fd,credentials:"same-origin"})
+        .then(function(r){return r.text().then(function(t){
+          try{return JSON.parse(t);}catch(e){
+            var why=r.status===413?"o áudio passou do tamanho que o servidor aceita":(r.status===403?"o servidor bloqueou o envio":(r.status>=500?"erro no servidor":"resposta inesperada do servidor"));
+            return {success:false,error:"Não foi possível enviar o áudio ("+why+", HTTP "+r.status+"). Tente um áudio mais curto."};
+          }
+        });})
+        .then(function(d){sending.remove();if(d.success)recShowSent();else alert("Erro: "+(d.error||"falha"));})
+        .catch(function(e){sending.remove();alert("Erro: "+e.message);});
       };
-      _rec.start();
+      // Sem fatiar em pedaços: o arquivo gravado em pedaços saía sem a duração e o player
+      // mostrava só "0:00" (30 min a 32 kbps são ~7 MB, cabe na memória sem problema)
+      rec.start();
       document.getElementById("audioRecordBtn").style.background="#dc2626";
       document.getElementById("audioRecordBtn").style.color="white";
+      var old=document.getElementById("recInd");if(old)old.remove();
       var ind=document.createElement("div");ind.id="recInd";
-      ind.style.cssText="position:fixed;bottom:80px;right:20px;background:#dc2626;color:white;padding:12px 20px;border-radius:24px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.3);z-index:1000";
-      ind.textContent="Gravando... (clique no mic para parar)";
+      ind.style.cssText="position:fixed;bottom:130px;right:20px;background:#dc2626;color:white;padding:12px 20px;border-radius:24px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.3);z-index:1001;cursor:pointer";
+      ind.title="Parar e enviar";
+      ind.onclick=function(){toggleRec();};
+      var t0=Date.now();
+      ind.textContent="● Gravando 0:00 · clique para parar e enviar";
       document.body.appendChild(ind);
-      setTimeout(function(){if(_rec&&_rec.state==="recording")toggleRec();},60000);
-    }).catch(function(e){alert("Erro microfone: "+e.message);});
+      _recTick=setInterval(function(){ind.textContent="● Gravando "+recFmt(Date.now()-t0)+" · clique para parar e enviar";},500);
+      // O limite vale só para ESTA gravação (antes o aviso de 60 s ficava armado e
+      // parava a gravação seguinte no meio)
+      _recTimer=setTimeout(function(){if(_rec===rec&&rec.state==="recording"){alert("Gravação chegou a 30 minutos e será enviada.");toggleRec();}},REC_MAX_MS);
+    }).catch(function(e){_recStarting=false;alert("Erro microfone: "+e.message);});
   }
 }
 </script>';
@@ -3322,6 +3464,8 @@ function toggleRec(){
     echo '<div style="flex:1;position:relative">';
     echo '<div id="quickRepliesDropdown" class="quick-replies-dropdown" style="display:none"></div>';
     echo '<textarea id="chatMessageInput" class="whatsapp-input" name="message" placeholder="Digite uma mensagem (use / para respostas rápidas)" rows="1" required style="width:100%"></textarea>';
+    // Celular: dica curta para o campo não ocupar 3 linhas
+    echo '<script>try{if(window.matchMedia("(max-width: 760px)").matches){document.getElementById("chatMessageInput").placeholder="Mensagem";}}catch(e){}</script>';
     echo '</div>';
 
     // Referenciar uma demanda: escolhe o card e o início da mensagem vem pronto

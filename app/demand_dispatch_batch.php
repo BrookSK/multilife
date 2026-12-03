@@ -36,9 +36,9 @@ function dispatch_member_key(string $jidOrPhone): string
  *
  * Usado para NUNCA re-adicionar quem já está no grupo: chamadas de "add" com
  * membros existentes (ou o próprio número da instância) derrubam a sessão do
- * WhatsApp na Evolution (instância vai para 'close').
+ * WhatsApp na API do WhatsApp (instância vai para 'close').
  */
-function dispatch_group_member_keys(EvolutionApiV1 $api, string $groupJid): ?array
+function dispatch_group_member_keys(WhatsAppApi $api, string $groupJid): ?array
 {
     $r = $api->findGroupMembers($groupJid);
     $code = (int)($r['status'] ?? 0);
@@ -131,7 +131,7 @@ function demand_dispatch_normalize_phone(string $phone): ?string
  * @param string $groupJid  JID do grupo (com @g.us)
  * @param int|null $groupDbId  id em whatsapp_groups
  * @param string[] $phones  telefones normalizados (55...)
- * @param string $instanceName  instância Evolution já resolvida (para não re-probing)
+ * @param string $instanceName  instância API do WhatsApp já resolvida (para não re-probing)
  * @param int|null $userId
  * @return array{run_id:int, total:int, jobs:int}
  */
@@ -190,7 +190,7 @@ function demand_dispatch_enqueue_members(
     $jobsCreated = 0;
     $chunks = array_chunk($pending, DEMAND_DISPATCH_BATCH_SIZE);
     foreach ($chunks as $chunk) {
-        integration_job_enqueue('evolution', 'demand_dispatch_add_members', [
+        integration_job_enqueue('whatsapp', 'demand_dispatch_add_members', [
             'run_id' => $runId,
             'demand_id' => $demandId,
             'group_jid' => $groupJid,
@@ -256,6 +256,28 @@ function demand_dispatch_ensure_run_columns(): void
 }
 
 /**
+ * Coluna demand_dispatch_logs.instance_name: o WhatsApp que enviou a captação ao
+ * grupo. A Lista de Espera abre a conversa com quem reagiu por esse mesmo número.
+ */
+function demand_dispatch_ensure_log_instance_column(): bool
+{
+    static $ok = null;
+    if ($ok !== null) {
+        return $ok;
+    }
+    try {
+        if (!db()->query("SHOW COLUMNS FROM demand_dispatch_logs LIKE 'instance_name'")->fetch()) {
+            db()->exec('ALTER TABLE demand_dispatch_logs ADD COLUMN instance_name VARCHAR(100) NULL');
+        }
+        $ok = true;
+    } catch (Throwable $e) {
+        error_log('[DISPATCH] coluna instance_name: ' . $e->getMessage());
+        $ok = false;
+    }
+    return $ok;
+}
+
+/**
  * Cria um "run" de disparo completo e enfileira o job que o executará no worker.
  *
  * @return int run_id criado
@@ -278,7 +300,7 @@ function demand_dispatch_enqueue_full(int $demandId, int $subRequestId, ?int $us
     ]);
     $runId = (int)db()->lastInsertId();
 
-    $jobId = integration_job_enqueue('evolution', 'demand_dispatch_run', [
+    $jobId = integration_job_enqueue('whatsapp', 'demand_dispatch_run', [
         'run_id' => $runId,
         'demand_id' => $demandId,
         'sub_request_id' => $subRequestId,
@@ -316,19 +338,69 @@ function demand_dispatch_kick_worker(int $jobId): void
         'token' => $cronToken,
         'job_id' => $jobId,
     ]);
-    try {
+    // Vai direto ao IP do servidor que está atendendo esta página (SERVER_ADDR),
+    // mantendo o domínio (Host/SNI). Na hospedagem o nome do próprio domínio,
+    // resolvido de dentro do servidor, recusa a conexão (ECONNREFUSED) e a
+    // captação ficava parada na fila.
+    $hostName = (string)preg_replace('/:\d+$/', '', $host);
+    $port = (int)(parse_url($scheme . '://' . $host, PHP_URL_PORT) ?: ($scheme === 'https' ? 443 : 80));
+    $serverIp = trim((string)($_SERVER['SERVER_ADDR'] ?? ''));
+    $resolve = [];
+    if ($serverIp !== '' && filter_var($serverIp, FILTER_VALIDATE_IP) && !filter_var($hostName, FILTER_VALIDATE_IP)) {
+        $resolve = [$hostName . ':' . $port . ':' . (strpos($serverIp, ':') !== false ? '[' . $serverIp . ']' : $serverIp)];
+    }
+    $attempt = static function (array $resolveList) use ($url): array {
         $ch = curl_init($url);
-        curl_setopt_array($ch, [
+        $opts = [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_SSL_VERIFYHOST => false,
             CURLOPT_CONNECTTIMEOUT => 2,
             // Só precisa entregar a requisição; o worker usa ignore_user_abort.
-            CURLOPT_TIMEOUT_MS => 800,
+            CURLOPT_TIMEOUT_MS => 1500,
             CURLOPT_NOSIGNAL => true,
-        ]);
-        curl_exec($ch);
-        curl_close($ch);
+        ];
+        if ($resolveList) {
+            $opts[CURLOPT_RESOLVE] = $resolveList;
+        }
+        curl_setopt_array($ch, $opts);
+        $body = curl_exec($ch);
+        $out = [
+            'errno' => curl_errno($ch),
+            'error' => curl_error($ch),
+            'http' => (int)curl_getinfo($ch, CURLINFO_HTTP_CODE),
+            'body' => is_string($body) ? mb_substr($body, 0, 200) : '',
+            // Conectou e mandou a requisição (o tempo esgotado depois disso é esperado)
+            'sent' => (float)curl_getinfo($ch, CURLINFO_PRETRANSFER_TIME) > 0,
+        ];
+        unset($ch);
+        return $out;
+    };
+    try {
+        $t0 = microtime(true);
+        $r = $attempt($resolve);
+        $via = $resolve ? 'IP do servidor ' . $serverIp : 'endereço público';
+        // Caminho pelo IP não conectou: tenta o endereço público normal
+        if ($resolve && $r['errno'] !== 0 && !$r['sent']) {
+            $r = $attempt([]);
+            $via = 'endereço público';
+        }
+        // 28 = tempo esgotado depois de mandar: esperado (o worker continua sozinho)
+        $delivered = $r['errno'] === 0 || ($r['errno'] === 28 && $r['sent']);
+        $httpOk = $r['errno'] !== 0 || ($r['http'] >= 200 && $r['http'] < 300);
+        if (function_exists('wa_event_log')) {
+            wa_event_log($delivered && $httpOk ? 'debug' : 'error', 'captacao', $delivered && $httpOk ? 'worker_acionado' : 'worker_nao_acionado', [
+                'http' => $r['http'] ?: null,
+                'ms' => (microtime(true) - $t0) * 1000,
+                'summary' => $delivered && $httpOk
+                    ? 'Envio da captação iniciado em segundo plano (job #' . $jobId . ', via ' . $via . ')'
+                    : 'NÃO foi possível iniciar o envio da captação em segundo plano (job #' . $jobId . '): '
+                        . ($r['errno'] ? $r['error'] : 'HTTP ' . $r['http'] . ' ' . $r['body'])
+                        . '. Ela fica esperando o cron integration_jobs_run.',
+                'error' => $delivered && $httpOk ? null : ($r['errno'] ? 'curl ' . $r['errno'] . ': ' . $r['error'] : 'HTTP ' . $r['http']),
+                'details' => ['job' => $jobId, 'via' => $via, 'host' => $hostName, 'ipServidor' => $serverIp, 'resposta' => $r['body']],
+            ]);
+        }
     } catch (Throwable $e) {
         error_log('[DISPATCH] Falha ao acionar worker imediato: ' . $e->getMessage());
     }
@@ -440,7 +512,7 @@ function authorization_requests_ensure_pending_patient_column(): void
 /**
  * CONFIRMAÇÃO DO ENVIO PELO WEBHOOK.
  *
- * Em grupo, a Evolution às vezes entrega a mensagem mas demora (ou nunca
+ * Em grupo, a API do WhatsApp às vezes entrega a mensagem mas demora (ou nunca
  * responde) à chamada de envio — o disparo ficava parado em "Enviando a
  * mensagem..." mesmo com a mensagem já no grupo. Quando o WhatsApp avisa pelo
  * webhook que a NOSSA mensagem (fromMe) com o token #CAP... chegou no grupo,
@@ -480,6 +552,18 @@ function demand_dispatch_confirm_from_webhook(string $event, array $data): void
         if ($upd->rowCount() === 0) {
             return; // já estava confirmado
         }
+        $confInst = trim((string)($data['instance'] ?? ($data['instanceName'] ?? '')));
+        if ($confInst !== '' && demand_dispatch_ensure_log_instance_column()) {
+            db()->prepare("UPDATE demand_dispatch_logs SET instance_name = :inst
+                           WHERE capture_token = :tk AND (instance_name IS NULL OR instance_name = '')")
+                ->execute(['inst' => $confInst, 'tk' => $token]);
+        }
+        if (function_exists('wa_event_log')) {
+            wa_event_log('info', 'captacao', 'disparo_confirmado', [
+                'jid' => $remoteJid, 'message_id' => $externalId !== '' ? $externalId : null, 'status' => $token,
+                'summary' => 'Captação #' . $demandId . ' confirmada no grupo pelo WhatsApp (' . $token . ')',
+            ]);
+        }
         // Encerra o acompanhamento que ainda estiver esperando a resposta do envio.
         db()->prepare("UPDATE demand_dispatch_runs
             SET status = 'completed', phase = 'done',
@@ -490,5 +574,11 @@ function demand_dispatch_confirm_from_webhook(string $event, array $data): void
             ->execute(['d' => $demandId]);
     } catch (Throwable $e) {
         error_log('[DISPATCH_CONFIRM] ' . $e->getMessage());
+        if (function_exists('wa_event_log')) {
+            wa_event_log('error', 'captacao', 'confirmar_disparo_falhou', [
+                'jid' => $remoteJid, 'message_id' => $externalId !== '' ? $externalId : null, 'status' => $token,
+                'summary' => 'Captação #' . $demandId . ': erro ao marcar o envio como confirmado', 'error' => $e,
+            ]);
+        }
     }
 }

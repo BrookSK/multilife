@@ -14,11 +14,11 @@ if (empty($groupId)) {
     exit;
 }
 
-$baseUrl = admin_setting_get('evolution.base_url');
-$apiKey = admin_setting_get('evolution.api_key');
+$baseUrl = wa_api_base_url();
+$apiKey = wa_api_key();
 $_currentUserId = (int)($_SESSION['auth_user_id'] ?? 0);
 $_userInst = whatsapp_get_user_instance($_currentUserId);
-$instanceName = $_userInst ? $_userInst['instance_name'] : admin_setting_get('evolution.instance');
+$instanceName = $_userInst ? $_userInst['instance_name'] : wa_default_instance();
 
 $groupData = null;
 $participants = [];
@@ -26,15 +26,9 @@ $participants = [];
 if (!empty($baseUrl) && !empty($apiKey) && !empty($instanceName)) {
     try {
         // Buscar dados do grupo
-        $ch = curl_init($baseUrl . '/group/participants/' . urlencode($instanceName) . '?groupJid=' . urlencode($groupId));
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, ['apikey: ' . $apiKey]);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 10);
-        
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        $rawRes = wa_raw_request('GET', $baseUrl . '/group/participants/' . urlencode($instanceName) . '?groupJid=' . urlencode($groupId), null, 15);
+        $response = $rawRes['body'];
+        $httpCode = $rawRes['status'];
         
         if ($httpCode === 200) {
             $data = json_decode($response, true);
@@ -50,16 +44,16 @@ if (!empty($baseUrl) && !empty($apiKey) && !empty($instanceName)) {
 // ============================================================
 // DECODIFICAR @lid → número real + nome (item: resolver Linked IDs)
 // ============================================================
-// 1) Montar mapa LID → número real a partir dos contatos da Evolution.
+// 1) Montar mapa LID → número real a partir dos contatos da API do WhatsApp.
 $lidToPhone = [];
 if (!empty($baseUrl) && !empty($apiKey) && !empty($instanceName)) {
     try {
-        $api = new EvolutionApiV1($baseUrl, $apiKey, $instanceName);
+        $api = new WhatsAppApi($baseUrl, $apiKey, $instanceName);
         $contactsRes = $api->findContacts();
         $contactsJson = $contactsRes['json'] ?? [];
         if (is_array($contactsJson)) {
             foreach ($contactsJson as $c) {
-                // A Evolution v2 pode trazer 'id' (jid real) e 'lid' no mesmo contato,
+                // A API do WhatsApp pode trazer 'id' (jid real) e 'lid' no mesmo contato,
                 // ou o remoteJid com o número e um campo separado de lid.
                 $cid = (string)($c['id'] ?? ($c['remoteJid'] ?? ''));
                 $clid = (string)($c['lid'] ?? '');
@@ -139,6 +133,11 @@ function resolveParticipant(array $participant, array $lidToPhone, array $phoneT
         $displayPhone = '(' . $ddd . ') ' . $num;
     }
 
+    // API oficial: nome de usuário do WhatsApp guardado com o participante
+    if ($name === '' && trim((string)($participant['name'] ?? '')) !== '') {
+        $name = trim((string)$participant['name']);
+    }
+
     return [
         'phone' => $phone,
         'display_phone' => $displayPhone !== '' ? $displayPhone : '(número não identificado)',
@@ -209,6 +208,117 @@ echo '<a href="/chat_web.php?type=groups&chat=' . urlencode($groupId) . '" class
 echo '</div>';
 echo '</section>';
 
+// ================================================================
+// API OFICIAL: partes do grupo (grupos da Meta de até 8 pessoas) e convites
+// ================================================================
+if (function_exists('wa_groups_is_cloud') && wa_groups_is_cloud() && function_exists('wa_cgl_overview')) {
+    $ov = wa_cgl_overview($groupId);
+    $gMeta = wa_cgl_group_meta($ov['primary']);
+    $nameOf = static function (string $key, ?string $stored) use ($phoneToName): string {
+        if ($stored !== null && $stored !== '') {
+            return $stored;
+        }
+        foreach ([$key, '55' . $key, strlen($key) === 12 ? substr($key, 0, 4) . '9' . substr($key, 4) : ''] as $v) {
+            if ($v !== '' && isset($phoneToName[$v])) {
+                return $phoneToName[$v];
+            }
+        }
+        return 'Não identificado';
+    };
+    $fmtPhone = static function (string $key): string {
+        if (str_starts_with($key, 'u:')) {
+            return 'usuário ' . substr($key, 2);
+        }
+        if (strlen($key) >= 12 && str_starts_with($key, '55')) {
+            return '(' . substr($key, 2, 2) . ') ' . substr($key, 4);
+        }
+        return $key;
+    };
+    $totJoined = 0;
+    $totPending = 0;
+    foreach ($ov['parts'] as $p) {
+        $totJoined += $p['joined'];
+        $totPending += $p['pending'];
+    }
+    echo '<style>
+.cglParts{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin:10px 0 14px}
+.cglPart{border:1px solid hsl(var(--border));border-radius:10px;padding:10px 12px;min-width:0}
+.cglPart b{display:block}
+.cglBar{height:6px;border-radius:4px;background:hsl(var(--secondary));overflow:hidden;margin:6px 0}
+.cglBar i{display:block;height:100%;background:hsl(var(--primary))}
+.cglLink{font-size:12px;word-break:break-all}
+.cglRow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 4px;border-bottom:1px solid hsl(var(--border))}
+.cglRow > div{min-width:0}
+.cglTag{display:inline-block;font-size:11px;font-weight:600;border-radius:999px;padding:2px 8px;margin-right:4px}
+.cglTag.j{background:#dcfce7;color:#166534}.cglTag.i{background:#fef9c3;color:#854d0e}.cglTag.l{background:#f1f5f9;color:#475569}.cglTag.x{background:#fee2e2;color:#991b1b}
+.cglActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px}
+@media (max-width:480px){.cglParts{grid-template-columns:1fr}.cglActions .btn{width:100%}}
+</style>';
+    echo '<section class="card col12">';
+    echo '<h3>Grupos da Meta e convites</h3>';
+    echo '<p style="font-size:13px;color:hsl(var(--muted-foreground));line-height:1.55;margin:4px 0 0">Na API oficial cada grupo do WhatsApp tem no máximo <strong>' . (int)$ov['max'] . ' participantes</strong>. '
+        . 'Quando um enche, o sistema cria a próxima parte sozinho e manda o convite dela. No sistema continua <strong>um grupo só</strong>: a mensagem enviada aqui sai em todas as partes, e o que chega de qualquer parte aparece neste chat. '
+        . 'Um convite sem resposta guarda a vaga por ' . (int)$ov['hold_hours'] . ' h.</p>';
+    echo '<div style="font-size:13px;margin-top:8px"><strong>' . count($ov['parts']) . '</strong> parte(s) · <strong>' . $totJoined . '</strong> no grupo · <strong>' . $totPending . '</strong> convite(s) aguardando</div>';
+    echo '<div class="cglParts">';
+    foreach ($ov['parts'] as $p) {
+        $used = min($ov['max'], $p['joined'] + $p['pending']);
+        $pct = $ov['max'] > 0 ? (int)round($used * 100 / $ov['max']) : 0;
+        echo '<div class="cglPart"><b>Parte ' . (int)$p['number'] . ($p['number'] === 1 ? ' (principal)' : '') . '</b>';
+        echo '<div class="cglBar"><i style="width:' . $pct . '%"></i></div>';
+        echo '<div style="font-size:12px;color:hsl(var(--muted-foreground))">' . (int)$p['joined'] . ' no grupo · ' . (int)$p['pending'] . ' aguardando · ' . max(0, $ov['max'] - $used) . ' vaga(s)</div>';
+        if ($p['link'] !== '') {
+            echo '<div class="cglLink"><a href="' . h($p['link']) . '" target="_blank" rel="noopener">' . h($p['link']) . '</a></div>';
+        }
+        echo '</div>';
+    }
+    echo '</div>';
+
+    echo '<div class="cglActions">';
+    if ($gMeta !== null && trim((string)$gMeta['specialty']) !== '' && trim((string)$gMeta['city']) !== '') {
+        $where = (string)$gMeta['specialty'] . ' · ' . (string)$gMeta['city'] . '/' . strtoupper((string)$gMeta['state']) . (trim((string)($gMeta['zone'] ?? '')) !== '' ? ' · ' . (string)$gMeta['zone'] : '');
+        echo '<form method="post" action="/chat_group_invite_compatible_post.php" style="margin:0" onsubmit="return confirm(\'Enviar convite para todos os profissionais de ' . h(addslashes($where)) . ' que ainda não foram convidados? Fora das 24 h o convite sai pelo modelo aprovado (cobrado pela Meta).\')">';
+        echo '<input type="hidden" name="group_id" value="' . h($groupId) . '">';
+        echo '<button type="submit" class="btn btnPrimary">Convidar todos os profissionais compatíveis</button></form>';
+        echo '<span style="font-size:12px;color:hsl(var(--muted-foreground))">' . h($where) . '</span>';
+    } else {
+        echo '<span style="font-size:12px;color:#854d0e">Para convidar os profissionais compatíveis, cadastre a especialidade e a cidade deste grupo em Grupos do WhatsApp.</span>';
+    }
+    echo '</div>';
+
+    if ($ov['members']) {
+        echo '<details style="margin-top:12px"' . (count($ov['members']) <= 30 ? ' open' : '') . '><summary style="cursor:pointer;font-weight:600">Situação dos convites (' . count($ov['members']) . ')</summary>';
+        echo '<div style="max-height:420px;overflow-y:auto;margin-top:6px">';
+        foreach ($ov['members'] as $m) {
+            $key = (string)$m['contact_key'];
+            $st = (string)$m['status'];
+            $held = $st === 'invited' && (int)$m['invited_at'] >= time() - $ov['hold_hours'] * 3600;
+            if ($st === 'joined') {
+                $tag = '<span class="cglTag j">No grupo</span>';
+                $when = (int)$m['joined_at'] ? 'entrou em ' . date('d/m H:i', (int)$m['joined_at']) : '';
+            } elseif ($st === 'invited') {
+                $tag = $held ? '<span class="cglTag i">Convidado</span>' : '<span class="cglTag x">Convite sem resposta</span>';
+                $when = (int)$m['invited_at'] ? 'convite em ' . date('d/m H:i', (int)$m['invited_at']) . ((string)$m['invited_by'] === 'auto' ? ' (automático)' : ((string)$m['invited_by'] === 'captacao' ? ' (captação)' : '')) : '';
+            } else {
+                $tag = '<span class="cglTag l">Saiu</span>';
+                $when = (int)$m['left_at'] ? 'em ' . date('d/m H:i', (int)$m['left_at']) : '';
+            }
+            echo '<div class="cglRow"><div><div style="font-weight:600">' . h($nameOf($key, $m['name'] ?? null)) . '</div>';
+            echo '<div style="font-size:12px;color:hsl(var(--muted-foreground))">' . $tag . h($fmtPhone($key)) . ' · parte ' . ((int)$m['position'] + 1) . ($when !== '' ? ' · ' . h($when) : '') . '</div></div>';
+            if ($st !== 'joined' && !str_starts_with($key, 'u:')) {
+                echo '<form method="post" action="/chat_group_add_members.php" style="margin:0">';
+                echo '<input type="hidden" name="group_id" value="' . h($groupId) . '">';
+                $resendTo = (string)preg_replace('/\D+/', '', (string)preg_replace('/@.*$/', '', (string)($m['jid'] ?? '')));
+                echo '<input type="hidden" name="participants[]" value="' . h($resendTo !== '' ? $resendTo : $key) . '">';
+                echo '<button type="submit" class="btn" style="font-size:12px;padding:6px 12px">Reenviar convite</button></form>';
+            }
+            echo '</div>';
+        }
+        echo '</div></details>';
+    }
+    echo '</section>';
+}
+
 echo '<section class="card col6">';
 echo '<h3>Participantes (' . count($participants) . ')</h3>';
 echo '<div style="max-height:500px;overflow-y:auto">';
@@ -217,7 +327,8 @@ if (empty($participants)) {
 } else {
     foreach ($participants as $participant) {
         $participantId = $participant['id'] ?? '';
-        $isAdmin = isset($participant['admin']) && $participant['admin'] === 'admin';
+        $isAdmin = isset($participant['admin']) && in_array($participant['admin'], ['admin', 'superadmin'], true);
+        $isOwnNumber = ($participant['admin'] ?? '') === 'superadmin' && wa_groups_is_cloud();
         $resolved = resolveParticipant($participant, $lidToPhone, $phoneToName);
         
         echo '<div style="display:flex;align-items:center;justify-content:space-between;padding:12px;border-bottom:1px solid hsl(var(--border))">';
@@ -229,9 +340,18 @@ if (empty($participants)) {
         if ($isAdmin) {
             echo '<div style="font-size:12px;color:hsl(var(--primary))">Administrador</div>';
         }
+        if (!empty($participant['cloudPart'])) {
+            echo '<div style="font-size:12px;color:hsl(var(--muted-foreground))">Parte ' . (int)$participant['cloudPart'] . ' do grupo</div>';
+        }
         echo '</div>';
-        echo '<div style="display:flex;gap:8px">';
-        if (!$isAdmin) {
+        echo '<div style="display:flex;gap:8px;flex-wrap:wrap">';
+        if ($isOwnNumber) {
+            echo '<span style="font-size:12px;color:hsl(var(--muted-foreground))">Número da empresa</span></div></div>';
+            continue;
+        }
+        if (!wa_provider_can('group_promote')) {
+            // API oficial: sem administradores além do número da empresa
+        } elseif (!$isAdmin) {
             echo '<form method="post" action="/chat_group_promote_member.php" style="display:inline">';
             echo '<input type="hidden" name="group_id" value="' . h($groupId) . '">';
             echo '<input type="hidden" name="participant_id" value="' . h($participantId) . '">';
@@ -257,7 +377,14 @@ echo '</div>';
 echo '</section>';
 
 echo '<section class="card col6">';
-echo '<h3>Adicionar Participantes</h3>';
+echo '<h3>' . (wa_provider_can('group_add_members') ? 'Adicionar Participantes' : 'Convidar participantes') . '</h3>';
+if (!wa_provider_can('group_add_members')) {
+    // API oficial: entra só quem aceitar o convite (máximo de participantes da Meta)
+    echo '<div style="padding:12px;border-radius:10px;background:#fffbeb;border:1px solid #fde68a;color:#854d0e;font-size:13px;line-height:1.55;margin-bottom:12px">'
+        . h(wa_provider_cannot_reason('group_add_members'))
+        . (function_exists('wa_groups_is_cloud') && wa_groups_is_cloud() ? ' Cada pessoa recebe o link da parte do grupo que tem vaga (até ' . (function_exists('wa_cloud_group_max') ? wa_cloud_group_max() : WA_CLOUD_GROUP_MAX_PARTICIPANTS) . ' por parte). Quem já está no grupo não recebe; quem já foi convidado recebe de novo.' : '')
+        . '</div>';
+}
 
 // Barra de filtros (filtragem client-side, sem recarregar a página).
 // Os handlers são inline (oninput/onchange) para funcionar independentemente da ordem de carregamento.
@@ -418,7 +545,7 @@ foreach ($professionals as $prof) {
 }
 echo '<div id="semResultados" style="display:none;padding:20px;text-align:center;color:hsl(var(--muted-foreground))">Nenhum profissional encontrado com os filtros aplicados.</div>';
 echo '</div>';
-echo '<button type="submit" class="btn btnPrimary">Adicionar Selecionados</button>';
+echo '<button type="submit" class="btn btnPrimary">' . (wa_provider_can('group_add_members') ? 'Adicionar Selecionados' : 'Enviar convite aos selecionados') . '</button>';
 echo '</form>';
 echo '</section>';
 

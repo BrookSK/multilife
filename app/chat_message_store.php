@@ -55,7 +55,7 @@ function chat_msg_find_by_external_id(string $externalId): int
 }
 
 /**
- * Grava a mídia ENVIADA pelo sistema (chat_send_media.php). A Evolution guarda a
+ * Grava a mídia ENVIADA pelo sistema (chat_send_media.php). A API do WhatsApp guarda a
  * mensagem antes de responder ao envio, então a sincronização ou o webhook podem
  * já ter criado a linha (sem o arquivo, mostrando só "[Imagem]"). Nesse caso a
  * linha existente é completada com o arquivo local, em vez de criar outra.
@@ -101,6 +101,28 @@ function chat_store_sent_media(array $f): int
             chat_msg_unlock($extId);
         }
     }
+}
+
+/**
+ * Coluna chat_messages.send_error (motivo de "não entregue" informado pela API
+ * oficial). Criada sozinha na primeira vez; false se não deu para criar.
+ */
+function chat_send_error_column(): bool
+{
+    static $ok = null;
+    if ($ok !== null) {
+        return $ok;
+    }
+    try {
+        if (!db()->query("SHOW COLUMNS FROM chat_messages LIKE 'send_error'")->fetch()) {
+            db()->exec('ALTER TABLE chat_messages ADD COLUMN send_error VARCHAR(255) NULL');
+        }
+        $ok = true;
+    } catch (Throwable $e) {
+        error_log('[CHAT_STORE] send_error: ' . $e->getMessage());
+        $ok = false;
+    }
+    return $ok;
 }
 
 /** Mesmo formato usado no resto do chat: número@s.whatsapp.net ou id@g.us. */
@@ -149,7 +171,7 @@ function chat_lid_lookup(string $lidJid): string
     }
 }
 
-/** LIDs conhecidos de um número (para buscar o histórico na Evolution). */
+/** LIDs conhecidos de um número (para buscar o histórico na API do WhatsApp). */
 function chat_lid_for_pn(string $pnJid): array
 {
     try {
@@ -207,22 +229,22 @@ function chat_lid_remember(string $lidJid, string $pnJid): void
 }
 
 /**
- * Descobre o número de um LID pelo histórico da Evolution: as mensagens
+ * Descobre o número de um LID pelo histórico da API do WhatsApp: as mensagens
  * RECEBIDAS desse contato trazem o número em senderPn/remoteJidAlt.
  */
-function chat_lid_resolve_via_evolution(string $lidJid, string $instanceName): string
+function chat_lid_resolve_via_api(string $lidJid, string $instanceName): string
 {
     if (substr($lidJid, -4) !== '@lid' || $instanceName === '') {
         return '';
     }
     try {
-        $api = new EvolutionApiV1(
-            (string)admin_setting_get('evolution.base_url'),
-            (string)admin_setting_get('evolution.api_key'),
+        $api = new WhatsAppApi(
+            (string)wa_api_base_url(),
+            (string)wa_api_key(),
             $instanceName
         );
         $res = $api->findRecentMessages($lidJid, 50, 6);
-        foreach (chat_evolution_records($res['json'] ?? null) as $rec) {
+        foreach (chat_wa_records($res['json'] ?? null) as $rec) {
             $key = is_array($rec['key'] ?? null) ? $rec['key'] : [];
             if ((string)($key['remoteJid'] ?? '') !== $lidJid) {
                 continue;
@@ -239,24 +261,24 @@ function chat_lid_resolve_via_evolution(string $lidJid, string $instanceName): s
             }
         }
     } catch (Throwable $e) {
-        error_log('[CHAT_STORE] erro ao resolver LID na Evolution: ' . $e->getMessage());
+        error_log('[CHAT_STORE] erro ao resolver LID na API do WhatsApp: ' . $e->getMessage());
     }
     return '';
 }
 
 /**
- * Baixa a mídia de uma mensagem pela Evolution (getBase64FromMediaMessage) e
+ * Baixa a mídia de uma mensagem pela API do WhatsApp (getBase64FromMediaMessage) e
  * grava em /uploads/chat_media/AAAA-MM/. Retorna ['url' => ..., 'mime' => ...] ou null.
  */
-function chat_evolution_fetch_media(array $rec, string $instanceName): ?array
+function chat_wa_fetch_media(array $rec, string $instanceName): ?array
 {
     if ($instanceName === '' || empty($rec['key']['id'])) {
         return null;
     }
     try {
-        $api = new EvolutionApiV1(
-            (string)admin_setting_get('evolution.base_url'),
-            (string)admin_setting_get('evolution.api_key'),
+        $api = new WhatsAppApi(
+            (string)wa_api_base_url(),
+            (string)wa_api_key(),
             $instanceName
         );
         $res = http_json_request(
@@ -292,15 +314,20 @@ function chat_evolution_fetch_media(array $rec, string $instanceName): ?array
         if (@file_put_contents($dir . '/' . $name, $bin) === false) {
             return null;
         }
-        return ['url' => '/uploads/chat_media/' . date('Y-m') . '/' . $name, 'mime' => $mime];
+        $url = '/uploads/chat_media/' . date('Y-m') . '/' . $name;
+        if (function_exists('wa_media_log_saved')) {
+            $t = strtolower(explode('/', $baseMime)[0]);
+            wa_media_log_saved($rec, ['type' => $t === 'image' ? ($baseMime === 'image/webp' ? 'sticker' : 'image') : $t, 'mime' => $mime], $bin, $url, 'serviço');
+        }
+        return ['url' => $url, 'mime' => $mime];
     } catch (Throwable $e) {
-        error_log('[CHAT_STORE] erro ao baixar mídia da Evolution: ' . $e->getMessage());
+        error_log('[CHAT_STORE] erro ao baixar mídia da API do WhatsApp: ' . $e->getMessage());
         return null;
     }
 }
 
-/** Horário (unix) de um registro da Evolution (número, string ou {low,high}). */
-function chat_evolution_record_ts(array $rec): int
+/** Horário (unix) de um registro da API do WhatsApp (número, string ou {low,high}). */
+function chat_wa_record_ts(array $rec): int
 {
     $raw = $rec['messageTimestamp'] ?? 0;
     if (is_array($raw)) {
@@ -310,7 +337,7 @@ function chat_evolution_record_ts(array $rec): int
 }
 
 /** Lista de mensagens da resposta do findMessages (formatos v1 e v2). */
-function chat_evolution_records($json): array
+function chat_wa_records($json): array
 {
     if (!is_array($json)) {
         return [];
@@ -320,17 +347,17 @@ function chat_evolution_records($json): array
 }
 
 // ---------------------------------------------------------------------------
-// Importação do histórico da Evolution (reserva quando o webhook não entrega)
+// Importação do histórico da API do WhatsApp (reserva quando o webhook não entrega)
 // ---------------------------------------------------------------------------
 
 /**
- * Grava uma mensagem vinda do findMessages da Evolution, se ainda não existir.
+ * Grava uma mensagem vinda do findMessages da API do WhatsApp, se ainda não existir.
  * Usada pela sincronização da conversa aberta: garante que respostas enviadas
  * pelo celular apareçam mesmo que o webhook falhe ou chegue com LID.
  *
  * @return int id da linha criada (0 se já existia ou foi ignorada)
  */
-function chat_import_evolution_record(array $rec, string $instanceName, string $conversationJid): int
+function chat_import_wa_record(array $rec, string $instanceName, string $conversationJid): int
 {
     $key = is_array($rec['key'] ?? null) ? $rec['key'] : [];
     $extId = (string)($key['id'] ?? '');
@@ -376,7 +403,7 @@ function chat_import_evolution_record(array $rec, string $instanceName, string $
     }
 
     $fromMe = !empty($key['fromMe']) ? 1 : 0;
-    $ts = chat_evolution_record_ts($rec);
+    $ts = chat_wa_record_ts($rec);
     if ($ts <= 0) {
         $ts = time();
     }
@@ -407,8 +434,8 @@ function chat_import_evolution_record(array $rec, string $instanceName, string $
             }
         }
         $senderName = (!$fromMe && !empty($rec['pushName'])) ? (string)$rec['pushName'] : null;
-        // Mídia: baixa o arquivo da Evolution (senão aparece só "[Imagem]")
-        $media = $type !== 'text' ? chat_evolution_fetch_media($rec, $instanceName) : null;
+        // Mídia: baixa o arquivo da API do WhatsApp (senão aparece só "[Imagem]")
+        $media = $type !== 'text' ? chat_wa_fetch_media($rec, $instanceName) : null;
         db()->prepare("INSERT INTO chat_messages
                 (remote_jid, instance_name, message_text, message_type, media_url, media_mime_type, media_filename, from_me, message_timestamp, sender_name, external_message_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -418,6 +445,16 @@ function chat_import_evolution_record(array $rec, string $instanceName, string $
                 $fromMe, $ts, $senderName, $extId,
             ]);
         $newId = (int)db()->lastInsertId();
+        if (function_exists('wa_event_log')) {
+            // Mensagem que o webhook não tinha entregue até agora: o atraso fica visível no log
+            $lateSec = max(0, time() - $ts);
+            wa_event_log($lateSec > 60 ? 'warn' : 'info', 'processamento', 'importada_pela_sincronizacao', [
+                'instance' => $instanceName !== '' ? $instanceName : null, 'jid' => $jid, 'message_id' => $extId, 'status' => $type,
+                'summary' => 'Mensagem ' . ($fromMe ? 'enviada' : 'recebida') . ' NÃO tinha chegado pelo webhook: buscada no serviço ao abrir/atualizar a conversa, '
+                    . $lateSec . ' s depois de enviada',
+                'details' => ['atrasoSeg' => $lateSec, 'texto' => mb_substr($text, 0, 200), 'tela' => (string)($_SERVER['SCRIPT_NAME'] ?? '')],
+            ]);
+        }
 
         // Conversa sobe na lista (também quando a mensagem foi ENVIADA)
         db()->prepare("INSERT IGNORE INTO chat_contacts (remote_jid, instance_name, contact_name, is_group, last_message_timestamp)
@@ -448,6 +485,10 @@ function chat_import_evolution_record(array $rec, string $instanceName, string $
 
 function chat_webhook_trace(string $event, array $key, string $result, string $resolvedJid = '', string $text = ''): void
 {
+    // Também no log detalhado do WhatsApp (/admin_whatsapp_eventos.php), que guarda por mais tempo
+    if (function_exists('wa_event_log_from_trace')) {
+        wa_event_log_from_trace($event, $key, $result, $resolvedJid, $text);
+    }
     try {
         static $ready = false;
         if (!$ready) {

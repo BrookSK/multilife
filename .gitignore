@@ -17,10 +17,9 @@ testes/stress/_resultados/
 # Arquivos internos gerados no servidor: sessões (app/bootstrap.php) e
 # logs arquivados (storage/log_archive, app/integrations.php)
 storage/
+multilife-baileys-integracao.md
+# Guia recebido do servidor GOWA: tem a senha do Basic Auth (nunca no git)
+docs/multilife-gowa-integracao.md
 
 # Escrito sozinho pelo sistema (banco e chave do serviço WhatsApp): nunca vai para o git
 ml-baileys-service/runtime-config.php
-
-# Guias locais de integração: o do GOWA tem a senha do Basic Auth (nunca no git)
-multilife-baileys-integracao.md
-docs/multilife-gowa-integracao.md

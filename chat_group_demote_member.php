@@ -15,14 +15,14 @@ if (empty($groupId) || empty($participantId)) {
     exit;
 }
 
-$baseUrl = admin_setting_get('evolution.base_url');
-$apiKey = admin_setting_get('evolution.api_key');
+$baseUrl = wa_api_base_url();
+$apiKey = wa_api_key();
 $_currentUserId = (int)($_SESSION['auth_user_id'] ?? 0);
 $_userInst = whatsapp_get_user_instance($_currentUserId);
-$instanceName = $_userInst ? $_userInst['instance_name'] : admin_setting_get('evolution.instance');
+$instanceName = $_userInst ? $_userInst['instance_name'] : wa_default_instance();
 
 if (empty($baseUrl) || empty($apiKey) || empty($instanceName)) {
-    flash_set('error', 'Evolution API não configurada.');
+    flash_set('error', 'API do WhatsApp não configurada.');
     header('Location: /chat_manage_group.php?id=' . urlencode($groupId));
     exit;
 }
@@ -33,26 +33,16 @@ try {
         'participants' => [$participantId]
     ];
     
-    $ch = curl_init($baseUrl . '/group/updateParticipant/' . urlencode($instanceName) . '/demote');
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        'apikey: ' . $apiKey,
-        'Content-Type: application/json'
-    ]);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    $payload['action'] = 'demote';
+    $rawRes = wa_raw_request('POST', $baseUrl . '/group/updateParticipant/' . urlencode($instanceName) . '/demote', $payload, 60);
+    $response = $rawRes['body'];
+    $httpCode = $rawRes['status'];
     
     if ($httpCode === 200 || $httpCode === 201) {
         flash_set('success', 'Participante rebaixado de administrador!');
         audit_log('update', 'chat_groups', $groupId, null, ['action' => 'demote_member', 'participant' => $participantId]);
     } else {
-        flash_set('error', 'Erro ao rebaixar participante. Código: ' . $httpCode);
+        flash_set('error', 'Erro ao rebaixar participante: ' . wa_api_error_message(['status' => $httpCode, 'json' => $rawRes['json'], 'body_raw' => $rawRes['body'] !== '' ? $rawRes['body'] : $rawRes['error']]));
     }
 } catch (Exception $e) {
     flash_set('error', 'Erro: ' . $e->getMessage());

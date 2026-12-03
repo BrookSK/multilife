@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * "Baixar de novo": nova tentativa de buscar na Evolution o arquivo de uma
+ * "Baixar de novo": nova tentativa de buscar na API do WhatsApp o arquivo de uma
  * mensagem que chegou sem ele (aparecia só "[Imagem]"). Responde JSON.
  */
 

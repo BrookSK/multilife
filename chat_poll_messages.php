@@ -60,7 +60,8 @@ try {
             mentioned_jids,
             sender_name,
             participant_jid,
-            external_message_id
+            external_message_id" . (chat_send_error_column() ? ",
+            send_error" : '') . "
         FROM chat_messages
         WHERE remote_jid = ?
           AND " . $cursorSql . $instSql . "
@@ -70,16 +71,10 @@ try {
     $stmt->execute(array_merge([$chatId], $cursorParams, $instParams));
     $messages = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-    // Converter URLs relativas para absolutas
-    $protocol = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-    $host = $_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? 'localhost';
-
-    foreach ($messages as &$msg) {
-        if (!empty($msg['media_url']) && $msg['media_url'][0] === '/' && strpos($msg['media_url'], 'http') !== 0) {
-            $msg['media_url'] = $protocol . '://' . $host . $msg['media_url'];
-        }
-    }
-    unset($msg);
+    // URL da mídia fica RELATIVA ("/uploads/..."), igual à da página: o navegador usa
+    // o mesmo protocolo e domínio da tela. Antes virava "http://..." quando o PHP
+    // estava atrás do proxy da hospedagem, e o navegador bloqueava a imagem numa
+    // página https (aparecia quebrada até dar F5).
 
     // Buscar reações para as mensagens retornadas
     $externalIds = array_filter(array_column($messages, 'external_message_id'));
@@ -115,13 +110,34 @@ try {
         $lastIdOut = max($lastIdOut, (int)$m['id']);
     }
 
+    // API oficial: a falha de entrega chega segundos depois do envio, para mensagens
+    // que já estão na tela. Devolve as falhas recentes desta conversa.
+    $failed = [];
+    if (function_exists('wa_provider_in_use') && wa_provider_in_use('cloud') && chat_send_error_column()) {
+        try {
+            $stF = db()->prepare("SELECT id, external_message_id, send_error FROM chat_messages
+                                  WHERE remote_jid = ? AND from_me = 1 AND send_error IS NOT NULL AND message_timestamp > ?" . $instSql . "
+                                  ORDER BY id DESC LIMIT 30");
+            $stF->execute(array_merge([$chatId, time() - 3 * 86400], $instParams));
+            foreach ($stF->fetchAll(PDO::FETCH_ASSOC) as $f) {
+                $failed[] = ['key' => (string)($f['external_message_id'] ?: 'row-' . (int)$f['id']), 'row_id' => (int)$f['id'], 'error' => (string)$f['send_error']];
+            }
+        } catch (Throwable $e) {}
+    }
+
     echo json_encode([
         'messages'       => $messages,
         'count'          => count($messages),
         'last_timestamp' => $lastTimestamp,
         'last_id'        => $lastIdOut,
+        'failed'         => $failed,
     ]);
 } catch (Exception $e) {
     error_log('Erro no chat_poll_messages: ' . $e->getMessage());
+    wa_event_log('error', 'processamento', 'atualizacao_do_chat_falhou', [
+        'jid' => $chatId,
+        'summary' => 'A atualização automática da conversa aberta falhou (mensagens novas só aparecem com F5): ' . mb_substr($e->getMessage(), 0, 200),
+        'error' => $e,
+    ]);
     echo json_encode(['messages' => [], 'last_timestamp' => $since, 'last_id' => $lastId, 'error' => $e->getMessage()]);
 }

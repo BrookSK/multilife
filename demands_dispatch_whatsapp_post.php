@@ -136,14 +136,14 @@ if (!function_exists('dispatch_wants_json')) {
     }
 }
 
-if (!function_exists('dispatch_evolution_error_text')) {
+if (!function_exists('dispatch_api_error_text')) {
     /**
-     * Extrai a mensagem de erro REAL devolvida pela Evolution API.
-     * A Evolution embrulha erros do Baileys (ex.: instância não é membro do
+     * Extrai a mensagem de erro REAL devolvida pela API do WhatsApp.
+     * A API do WhatsApp embrulha erros do Baileys (ex.: instância não é membro do
      * grupo, "forbidden", "item-not-found", "exists:false") em HTTP 400 — sem
      * isto o log do disparo mostrava só "HTTP 400", sem o motivo.
      */
-    function dispatch_evolution_error_text(array $res): string
+    function dispatch_api_error_text(array $res): string
     {
         $status = (int)($res['status'] ?? 0);
         $json = $res['json'] ?? null;
@@ -170,12 +170,12 @@ if (!function_exists('dispatch_evolution_error_text')) {
 }
 
 if (!function_exists('dispatch_instance_state')) {
-    /** Estado normalizado da instância na Evolution ('open', 'close', 'connecting'...). */
-    function dispatch_instance_state(EvolutionApiV1 $api): string
+    /** Estado normalizado da instância na API do WhatsApp ('open', 'close', 'connecting'...). */
+    function dispatch_instance_state(WhatsAppApi $api): string
     {
         // Cache curto por instância: o disparo verificava o estado da MESMA instância
         // várias vezes (escolha do remetente, cada envio, cada adição) — com a
-        // Evolution lenta, isso somava minutos.
+        // API do WhatsApp lenta, isso somava minutos.
         static $cache = [];
         $instKey = method_exists($api, 'getInstance') ? (string)$api->getInstance() : '';
         if ($instKey !== '' && isset($cache[$instKey]) && (time() - $cache[$instKey][1]) < 20) {
@@ -209,14 +209,14 @@ if (!function_exists('dispatch_pick_sender_for_group')) {
      * estado 'open' + enxerga o grupo via findGroupInfos (que consulta o
      * WhatsApp ao vivo, não o cache).
      *
-     * Por que isso é necessário: o cache de metadados de grupo da Evolution é
+     * Por que isso é necessário: o cache de metadados de grupo da API do WhatsApp é
      * global (chave = JID do grupo, compartilhado entre instâncias). Uma
      * instância desconectada/não autenticada passa pela checagem "Group not
      * found" usando o cache populado por OUTRA instância e quebra dentro do
      * Baileys em `authState.creds.me.id` -> "TypeError: Cannot read properties
      * of undefined (reading 'id')" (HTTP 400).
      *
-     * @return array{0: EvolutionApiV1, 1: string}|null
+     * @return array{0: WhatsAppApi, 1: string}|null
      */
     function dispatch_pick_sender_for_group(string $groupJid, ?string $preferred, array $instances, string $baseUrl, string $apiKey, array &$diag = []): ?array
     {
@@ -225,7 +225,7 @@ if (!function_exists('dispatch_pick_sender_for_group')) {
         static $picked = [];
         if (isset($picked[$groupJid]) && (time() - $picked[$groupJid][1]) < 60) {
             $cachedName = $picked[$groupJid][0];
-            return [new EvolutionApiV1($baseUrl, $apiKey, $cachedName), $cachedName];
+            return [new WhatsAppApi($baseUrl, $apiKey, $cachedName), $cachedName];
         }
         $names = [];
         if ($preferred !== null && $preferred !== '') {
@@ -237,7 +237,7 @@ if (!function_exists('dispatch_pick_sender_for_group')) {
                 $names[] = $n;
             }
         }
-        $def = (string)admin_setting_get('evolution.instance', '');
+        $def = (string)wa_default_instance();
         if ($def !== '') {
             $names[] = $def;
         }
@@ -253,7 +253,7 @@ if (!function_exists('dispatch_pick_sender_for_group')) {
                         continue;
                     }
                 }
-                $candidate = new EvolutionApiV1($baseUrl, $apiKey, $name);
+                $candidate = new WhatsAppApi($baseUrl, $apiKey, $name);
                 $state = dispatch_instance_state($candidate);
                 if (!in_array($state, ['open', 'connected'], true)) {
                     $diag[] = "$name: estado '" . ($state !== '' ? $state : '?') . "'";
@@ -301,10 +301,10 @@ if (!function_exists('dispatch_missing_members')) {
     /**
      * Filtra $jids deixando só quem AINDA NÃO está no grupo (e nunca o próprio
      * número da instância). Re-adicionar membros existentes / o próprio número
-     * derruba a sessão do WhatsApp na Evolution — por isso, se não der para ler
+     * derruba a sessão do WhatsApp na API do WhatsApp — por isso, se não der para ler
      * a lista de membros, retorna [] (não adiciona ninguém).
      */
-    function dispatch_missing_members(EvolutionApiV1 $api, string $groupJid, array $jids, string $selfNumber = ''): array
+    function dispatch_missing_members(WhatsAppApi $api, string $groupJid, array $jids, string $selfNumber = ''): array
     {
         $present = dispatch_group_member_keys($api, $groupJid);
         if ($present === null) {
@@ -324,13 +324,13 @@ if (!function_exists('dispatch_missing_members')) {
 
 if (!function_exists('dispatch_find_sent_by_token')) {
     /**
-     * Procura no histórico do grupo (Evolution) a mensagem com o token da
+     * Procura no histórico do grupo (API do WhatsApp) a mensagem com o token da
      * captação (#CAP...). Usado quando o envio deu timeout do nosso lado: a
-     * Evolution continua processando e a mensagem pode ter saído normalmente.
+     * API do WhatsApp continua processando e a mensagem pode ter saído normalmente.
      * Retorna o id da mensagem (key.id) se encontrada, '' se encontrada sem id,
      * ou null se não encontrada.
      */
-    function dispatch_find_sent_by_token(EvolutionApiV1 $api, string $groupJid, string $token): ?string
+    function dispatch_find_sent_by_token(WhatsAppApi $api, string $groupJid, string $token): ?string
     {
         if ($token === '') return null;
         $r = $api->findMessages($groupJid);
@@ -386,7 +386,7 @@ if (!function_exists('dispatch_abort')) {
 
 if ($DISPATCH_WORKER_MODE) {
     // ---- MODO WORKER (chamado pelo cron) ----
-    // O disparo é longo (chamadas HTTP à Evolution + eventuais reconexões).
+    // O disparo é longo (chamadas HTTP à API do WhatsApp + eventuais reconexões).
     // Sem isto, o PHP é morto por max_execution_time e o cron fetch-url do Plesk
     // derruba o processo ao desconectar — deixando o job preso em 'running' e o
     // run preso em 'sending'. Garante tempo e continuidade mesmo sem o cliente.
@@ -605,9 +605,16 @@ $memberStats = ['users' => 0, 'contacts' => 0, 'skipped_location' => 0, 'unknown
 // Profissionais (não equipe) deste disparo: nunca devem ser admin do grupo.
 $professionalPhones = [];
 
+// API OFICIAL (modo "direto", padrão): grupo da Meta tem no máximo 8 participantes
+// e ninguém entra sem aceitar o convite. A captação vai para cada profissional
+// numa conversa privada (app/demand_dispatch_direct.php); o bloco de grupo
+// abaixo (achar/criar grupo, adicionar membros) não roda.
+$cloudDirect = function_exists('wa_is_cloud') && wa_is_cloud() && wa_cloud_captacao_mode() === 'direct';
+
 // Buscar grupo compatível: especialidade + cidade + UF (+ zona). Nunca reaproveita
 // grupo de outra cidade.
 $groups = [];
+if (!$cloudDirect):
 $foundGroup = dispatch_find_group($specialty, $city, $state, $zone, $captadorInstanceName);
 if ($foundGroup === null) {
     // Ninguém cria o MESMO grupo ao mesmo tempo: duas captações simultâneas da mesma
@@ -635,8 +642,8 @@ if (count($groups) === 0) {
     
     try {
         // MULTI-INSTÂNCIA: Encontrar uma instância conectada para criar o grupo
-        $baseUrl = rtrim((string)admin_setting_get('evolution.base_url', ''), '/');
-        $apiKey = (string)admin_setting_get('evolution.api_key', '');
+        $baseUrl = rtrim((string)wa_api_base_url(), '/');
+        $apiKey = (string)wa_api_key();
         $instanceName = '';
         
         // Buscar todas as instâncias ativas, priorizando as conectadas.
@@ -653,6 +660,10 @@ if (count($groups) === 0) {
         ");
         $allInstForGroup->execute(['captador' => $captadorInstanceName]);
         $instRows = $allInstForGroup->fetchAll(PDO::FETCH_ASSOC);
+        // Grupos numa integração própria (Configurações → WhatsApp Conexão → Grupos): só números dela
+        if (function_exists('wa_instance_is_groups')) {
+            $instRows = array_values(array_filter($instRows, static fn($r) => wa_instance_is_groups((string)($r['instance_name'] ?? ''))));
+        }
         $skippedUnhealthy = [];
         
         foreach ($instRows as $instRow) {
@@ -667,19 +678,19 @@ if (count($groups) === 0) {
             }
             demand_dispatch_run_set_phase($DISPATCH_RUN_ID, 'creating_group', "Nenhum grupo para $locationLabel — verificando o WhatsApp '$instCandidate'...");
             try {
-                $tryApi = new EvolutionApiV1($baseUrl, $apiKey, $instCandidate);
+                $tryApi = new WhatsAppApi($baseUrl, $apiKey, $instCandidate);
                 try {
                     $connStateRes = $tryApi->connectionState();
                 } catch (Throwable $csErr) {
                     error_log("[DISPATCH] Instância '$instCandidate' não respondeu ao connectionState: " . $csErr->getMessage());
                     whatsapp_health_record($instCandidate, 'send_error', null, 'connectionState sem resposta: ' . $csErr->getMessage());
-                    $skippedUnhealthy[] = "$instCandidate: não respondeu (Evolution travada?)";
+                    $skippedUnhealthy[] = "$instCandidate: não respondeu (API do WhatsApp travada?)";
                     continue;
                 }
                 $connJson = $connStateRes['json'] ?? [];
                 $connHttpCode = (int)($connStateRes['status'] ?? 0);
                 
-                // Extrair estado da conexão - múltiplos formatos possíveis da Evolution API
+                // Extrair estado da conexão - múltiplos formatos possíveis da API do WhatsApp
                 $connInstanceState = '';
                 if (isset($connJson['instance']['state'])) {
                     $connInstanceState = (string)$connJson['instance']['state'];
@@ -763,6 +774,10 @@ if (count($groups) === 0) {
         }
         
         // Se nenhuma instância está conectada, mostrar erro com orientação clara
+        if ($instanceName === '' && function_exists('wa_providers_split') && wa_providers_split() && !$instRows) {
+            dispatch_abort('Os grupos estão configurados para usar ' . wa_provider_label(wa_groups_provider()) . ', mas não há nenhum número dessa integração no sistema. '
+                . 'Cadastre/conecte um número dela (Configurações → WhatsApp) ou volte os grupos para a mesma integração das conversas.');
+        }
         if ($instanceName === '') {
             dispatch_abort('Nenhuma instância WhatsApp disponível para criar o grupo'
                 . ($skippedUnhealthy ? ' (' . implode('; ', $skippedUnhealthy) . ')' : '')
@@ -770,10 +785,10 @@ if (count($groups) === 0) {
         }
         
         if ($baseUrl === '' || $apiKey === '') {
-            dispatch_abort('Evolution API não configurada (base_url/api_key). Configure em: Configurações → WhatsApp Conexão → aba Credenciais.');
+            dispatch_abort('API do WhatsApp não configurada (base_url/api_key). Configure em: Configurações → WhatsApp Conexão → aba Credenciais.');
         }
         
-        $api = new EvolutionApiV1($baseUrl, $apiKey, $instanceName);
+        $api = new WhatsAppApi($baseUrl, $apiKey, $instanceName);
         
         // Gerar nome do grupo: Especialidade - Cidade/UF[ - Zona] - N
         $location = $locationLabel;
@@ -793,7 +808,7 @@ if (count($groups) === 0) {
         $professionalPhones = array_values(array_diff($collected['phones'], $teamPhones));
         $allParticipants = array_values(array_unique(array_merge($collected['phones'], $teamPhones)));
         // O grupo é CRIADO com poucos participantes (equipe + até 20 profissionais):
-        // criar com centenas de números deixa a Evolution/WhatsApp muito lento e pode
+        // criar com centenas de números deixa a API do WhatsApp/WhatsApp muito lento e pode
         // falhar. O restante entra em lotes logo depois, ANTES do envio da mensagem.
         $participants = array_values(array_unique(array_merge(
             $teamPhones,
@@ -806,17 +821,17 @@ if (count($groups) === 0) {
             if ($captacaoTestMode) {
                 dispatch_abort('Modo de teste da captacao ligado, mas nenhum "profissional de teste" foi encontrado para esta especialidade. Marque ao menos um profissional como teste (ou desligue o modo de teste em Configuracoes > Funcionalidades).');
             }
-            $participants[] = preg_replace('/\D+/', '', (string)admin_setting_get('evolution.admin_phone', '5517991253062'));
+            $participants[] = preg_replace('/\D+/', '', (string)wa_setting('admin_phone', '5517991253062'));
         }
         
         error_log("[DISPATCH] Participantes para grupo: " . implode(', ', $participants));
         
         // Buscar credenciais base (NÃO sobrescrever $instanceName: manter a
         // instância conectada já escolhida acima, que prioriza a do captador).
-        $baseUrl = rtrim((string)admin_setting_get('evolution.base_url', ''), '/');
-        $apiKey = (string)admin_setting_get('evolution.api_key', '');
+        $baseUrl = rtrim((string)wa_api_base_url(), '/');
+        $apiKey = (string)wa_api_key();
         if ($instanceName === '') {
-            $instanceName = (string)admin_setting_get('evolution.instance', '');
+            $instanceName = (string)wa_default_instance();
         }
 
         // MULTI-INSTÂNCIA: ordem de tentativa — instância do captador primeiro,
@@ -831,10 +846,13 @@ if (count($groups) === 0) {
             if ($otherInst === '' || in_array($otherInst, $instancesToTry, true)) {
                 continue;
             }
+            if (function_exists('wa_instance_is_groups') && !wa_instance_is_groups((string)$otherInst)) {
+                continue;
+            }
             if (whatsapp_health_is_blocking(whatsapp_health_status((string)$otherInst)['level'])) {
                 continue;
             }
-            if (!in_array(dispatch_instance_state(new EvolutionApiV1($baseUrl, $apiKey, (string)$otherInst)), ['open', 'connected'], true)) {
+            if (!in_array(dispatch_instance_state(new WhatsAppApi($baseUrl, $apiKey, (string)$otherInst)), ['open', 'connected'], true)) {
                 continue;
             }
             $instancesToTry[] = $otherInst;
@@ -849,7 +867,7 @@ if (count($groups) === 0) {
         // Primeiro, tentar buscar grupo existente com cada instância
         foreach ($instancesToTry as $tryInst) {
             try {
-                $tryApi = new EvolutionApiV1($baseUrl, $apiKey, $tryInst);
+                $tryApi = new WhatsAppApi($baseUrl, $apiKey, $tryInst);
                 $fetchRes = $tryApi->fetchAllGroups(false);
                 $fetchCode = (int)($fetchRes['status'] ?? 0);
                 if ($fetchCode >= 200 && $fetchCode < 300) {
@@ -893,20 +911,9 @@ if (count($groups) === 0) {
             
             error_log("[DISPATCH] Criando grupo via instância '$usedInstanceName'. URL: $createUrl");
             
-            $ch = curl_init();
-            curl_setopt_array($ch, [
-                CURLOPT_URL => $createUrl,
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_TIMEOUT => 30,
-                CURLOPT_CUSTOMREQUEST => "POST",
-                CURLOPT_POSTFIELDS => $createPayload,
-                CURLOPT_HTTPHEADER => ["Content-Type: application/json", "apikey: " . $apiKey],
-                CURLOPT_SSL_VERIFYPEER => false,
-            ]);
-            
-            $createResponse = curl_exec($ch);
-            $createHttpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
+            $rawCreate = wa_raw_request('POST', $createUrl, $createPayload, 60);
+            $createResponse = $rawCreate['body'] !== '' ? $rawCreate['body'] : $rawCreate['error'];
+            $createHttpCode = $rawCreate['status'];
             
             error_log("[DISPATCH] Resposta criação (instância '$usedInstanceName'): HTTP $createHttpCode - " . substr($createResponse, 0, 500));
             
@@ -918,26 +925,15 @@ if (count($groups) === 0) {
                     $retryUrl = $baseUrl . '/group/create/' . urlencode($retryInst);
                     error_log("[DISPATCH] Tentando criar com instância alternativa: '$retryInst'");
                     
-                    $ch = curl_init();
-                    curl_setopt_array($ch, [
-                        CURLOPT_URL => $retryUrl,
-                        CURLOPT_RETURNTRANSFER => true,
-                        CURLOPT_TIMEOUT => 30,
-                        CURLOPT_CUSTOMREQUEST => "POST",
-                        CURLOPT_POSTFIELDS => $createPayload,
-                        CURLOPT_HTTPHEADER => ["Content-Type: application/json", "apikey: " . $apiKey],
-                        CURLOPT_SSL_VERIFYPEER => false,
-                    ]);
-                    
-                    $createResponse = curl_exec($ch);
-                    $createHttpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                    curl_close($ch);
+                    $rawRetry = wa_raw_request('POST', $retryUrl, $createPayload, 60);
+                    $createResponse = $rawRetry['body'] !== '' ? $rawRetry['body'] : $rawRetry['error'];
+                    $createHttpCode = $rawRetry['status'];
                     
                     error_log("[DISPATCH] Resposta (instância '$retryInst'): HTTP $createHttpCode - " . substr($createResponse, 0, 300));
                     
                     if ($createHttpCode >= 200 && $createHttpCode < 300) {
                         $usedInstanceName = $retryInst;
-                        $api = new EvolutionApiV1($baseUrl, $apiKey, $retryInst);
+                        $api = new WhatsAppApi($baseUrl, $apiKey, $retryInst);
                         error_log("[DISPATCH] ✅ Grupo criado com instância '$retryInst'!");
                         break;
                     }
@@ -1046,7 +1042,7 @@ if (count($groups) === 0) {
                 
                 error_log("[DISPATCH] ✅ Grupo criado automaticamente: '$groupName' (JID: $newGroupJid) com " . count($participants) . " participantes");
                 
-                // GARANTIA: algumas versões da Evolution ignoram 'participants' na
+                // GARANTIA: algumas versões da API do WhatsApp ignoram 'participants' na
                 // criação. Quem faltar é adicionado no bloco "ADICIONAR MEMBROS ANTES
                 // DO ENVIO" (mais abaixo), antes de a mensagem sair.
                 // Lista COMPLETA (a criação levou só uma parte).
@@ -1132,6 +1128,7 @@ if (count($groups) === 0) {
 }
 // Grupo criado e gravado em whatsapp_groups: libera as captações que estavam esperando.
 dispatch_group_lock_release();
+endif; // !$cloudDirect
 
 $tpl = trim((string)admin_setting_get(
     'demands.whatsapp_template',
@@ -1400,6 +1397,62 @@ if ($recentDispatch->fetch()) {
 }
 
 // ====================================================================
+// API OFICIAL — ENVIO DIRETO: uma mensagem para cada profissional (com o botão
+// "Tenho interesse"); fora das 24 h sai pelo modelo aprovado "Captação".
+// ====================================================================
+if ($cloudDirect) {
+    demand_dispatch_run_set_phase($DISPATCH_RUN_ID, 'sending', 'Enviando a captação direto para ' . count($collected['phones']) . ' profissional(is) pela API oficial...');
+    $directToken = '#CAP' . (string)$id . '-' . strtoupper(substr(bin2hex(random_bytes(6)), 0, 10));
+    // Na conversa privada o interesse é pelo botão (ou reação)
+    $directMsg = str_replace(
+        'Reaja a esta mensagem com qualquer emoji para demonstrar interesse.',
+        'Toque em *Tenho interesse* (ou reaja a esta mensagem) para demonstrar interesse.',
+        $msg
+    ) . "\n\n" . $directToken;
+    $professionalPhones = array_values(array_diff($collected['phones'], dispatch_team_phones($captacaoTestMode, auth_user_id())));
+    $directResult = demand_dispatch_direct_execute([
+        'demand_id' => (int)$id,
+        'run_id' => $DISPATCH_RUN_ID,
+        'user_id' => auth_user_id(),
+        'message' => $directMsg,
+        'token' => $directToken,
+        'phones' => $professionalPhones ?: $collected['phones'],
+        'captador_instance' => $captadorInstanceName,
+        'vars' => [
+            'numero' => (string)$d['id'],
+            'titulo' => $titleForMsg,
+            'local' => $repl['{street_neighborhood_city}'] !== '' ? $repl['{street_neighborhood_city}'] : $locationLabel,
+            'especialidade' => $specialty,
+            'frequencia' => $freqDisplay !== '' ? $freqDisplay : 'a combinar',
+        ],
+    ]);
+    if ($directResult['sent'] > 0) {
+        if ((string)$d['status'] === 'aguardando_captacao') {
+            db()->prepare("UPDATE demands SET status = 'em_captacao', assumed_by_user_id = :uid, assumed_at = NOW() WHERE id = :id")
+                ->execute(['id' => $id, 'uid' => auth_user_id()]);
+            db()->prepare('INSERT INTO demand_status_logs (demand_id, old_status, new_status, user_id, note) VALUES (:did, :os, :ns, :uid, :note)')
+                ->execute(['did' => $id, 'os' => 'aguardando_captacao', 'ns' => 'em_captacao', 'uid' => auth_user_id(), 'note' => 'realizar captacao (API oficial, envio direto)']);
+        }
+        if ($subRequest !== null) {
+            db()->prepare("UPDATE demand_sub_requests SET status = 'em_captacao', dispatched_at = NOW() WHERE id = :id")->execute(['id' => $subRequestId]);
+        }
+        audit_log('create', 'demand_dispatch', (string)$id, null, ['direct' => true, 'sent' => $directResult['sent'], 'failed' => $directResult['failed']]);
+    }
+    $directSummary = ' Enviada direto para ' . $directResult['sent'] . ' de ' . count($professionalPhones ?: $collected['phones']) . ' profissional(is) de ' . $locationLabel
+        . ' pelo WhatsApp "' . $directResult['instance'] . '" (API oficial).'
+        . ($dispatchScope === 'state' ? ' Ampliada para os profissionais do estado ' . $state . '.' : '')
+        . ($directResult['failed'] > 0 ? ' ' . $directResult['failed'] . ' não receberam: ' . mb_strimwidth($directResult['last_error'], 0, 200, '…') : '');
+    if ($directResult['sent'] > 0 && $directResult['failed'] === 0) {
+        demand_dispatch_run_finish($DISPATCH_RUN_ID, 'completed', 'Captação enviada via WhatsApp.' . $directSummary, $directResult['sent'], 0);
+    } elseif ($directResult['sent'] > 0) {
+        demand_dispatch_run_finish($DISPATCH_RUN_ID, 'completed_with_errors', 'Captação enviada para parte dos profissionais.' . $directSummary, $directResult['sent'], $directResult['failed']);
+    } else {
+        demand_dispatch_run_finish($DISPATCH_RUN_ID, 'failed', 'Captação NÃO enviada: ' . ($directResult['last_error'] !== '' ? mb_strimwidth($directResult['last_error'], 0, 300, '…') : 'nenhum profissional recebeu.'), 0, $directResult['failed']);
+    }
+    dispatch_stop();
+}
+
+// ====================================================================
 // SINCRONIZAR MEMBROS DO GRUPO: Antes de enviar a captação, verificar se há profissionais
 // compatíveis que ainda não estão no grupo e adicioná-los.
 // Isso garante que profissionais novos recebam a captação.
@@ -1465,7 +1518,7 @@ try {
     throw $e;
 }
 
-// Envio via Evolution (fora da transação)
+// Envio via API do WhatsApp (fora da transação)
 // MULTI-INSTÂNCIA: Tentar todas as instâncias conectadas, não apenas a padrão
 $api = null;
 $apiInstanceName = null;
@@ -1503,9 +1556,13 @@ try {
     ");
     $allInstances->execute(['owner' => $ownerInstanceName, 'captador' => $captadorInstanceName]);
     $instances = $allInstances->fetchAll();
+    // Captação em grupo: só os números da integração dos grupos enviam no grupo
+    if (!$cloudDirect && function_exists('wa_instance_is_groups')) {
+        $instances = array_values(array_filter($instances, static fn($r) => wa_instance_is_groups((string)($r['instance_name'] ?? ''))));
+    }
     
-    $baseUrl = (string)admin_setting_get('evolution.base_url', '');
-    $apiKey = (string)admin_setting_get('evolution.api_key', '');
+    $baseUrl = (string)wa_api_base_url();
+    $apiKey = (string)wa_api_key();
     
     // Tentar cada instância até encontrar uma conectada
     foreach ($instances as $inst) {
@@ -1517,7 +1574,7 @@ try {
         }
         
         try {
-            $tryApi = new EvolutionApiV1($baseUrl, $apiKey, $instName);
+            $tryApi = new WhatsAppApi($baseUrl, $apiKey, $instName);
             $connState = $tryApi->connectionState();
             $connJson = $connState['json'] ?? [];
             
@@ -1585,10 +1642,10 @@ try {
     
     // Fallback: se nenhuma instância do banco funcionou, tentar a instância padrão das admin_settings
     if ($api === null) {
-        $defaultInstName = (string)admin_setting_get('evolution.instance', '');
+        $defaultInstName = (string)wa_default_instance();
         if ($defaultInstName !== '') {
             try {
-                $tryApi = new EvolutionApiV1();
+                $tryApi = new WhatsAppApi();
                 $connState = $tryApi->connectionState();
                 $connJson = $connState['json'] ?? [];
                 $connInstanceState = (string)($connJson['instance']['state'] ?? ($connJson['state'] ?? ''));
@@ -1610,7 +1667,7 @@ try {
                 $instConnStatus = (string)($inst['connection_status'] ?? '');
                 if ($instName !== '' && $instConnStatus === 'connected') {
                     try {
-                        $api = new EvolutionApiV1($baseUrl, $apiKey, $instName);
+                        $api = new WhatsAppApi($baseUrl, $apiKey, $instName);
                         $apiInstanceName = $instName;
                         error_log("[DISPATCH] Usando instância '$instName' baseado no connection_status do banco (API não confirmou)");
                         break;
@@ -1624,10 +1681,10 @@ try {
     
     // Se nenhuma instância está conectada, tentar usar a padrão sem verificar (fallback agressivo)
     if ($api === null) {
-        $defaultInstName = (string)admin_setting_get('evolution.instance', '');
+        $defaultInstName = (string)wa_default_instance();
         if ($defaultInstName !== '' && $baseUrl !== '' && $apiKey !== '') {
             error_log("[DISPATCH] FALLBACK: Nenhuma instância confirmada como conectada. Tentando usar instância padrão '$defaultInstName' sem verificação...");
-            $api = new EvolutionApiV1($baseUrl, $apiKey, $defaultInstName);
+            $api = new WhatsAppApi($baseUrl, $apiKey, $defaultInstName);
             $apiInstanceName = $defaultInstName;
         }
     }
@@ -1651,7 +1708,7 @@ try {
     }
     // registra erro em todos
     $upd = db()->prepare('UPDATE demand_dispatch_logs SET dispatch_status = \'error\', error_message = :err WHERE demand_id = :did AND dispatch_status = \'queued\'');
-    $upd->execute(['err' => 'Evolution API não configurada: ' . mb_strimwidth($e->getMessage(), 0, 220, ''), 'did' => $id]);
+    $upd->execute(['err' => 'API do WhatsApp não configurada: ' . mb_strimwidth($e->getMessage(), 0, 220, ''), 'did' => $id]);
     dispatch_abort('WhatsApp não configurado. Configure em: Configurações → WhatsApp Conexão → aba Credenciais.');
 }
 
@@ -1665,7 +1722,7 @@ $toSend = $selLogs->fetchAll();
 // REMETENTE VERIFICADA: a instância escolhida acima pode ter vindo de um
 // fallback "sem verificação" (desconectada / não autenticada). Enviar por ela
 // gera "TypeError: Cannot read properties of undefined (reading 'id')" na
-// Evolution. Trocamos por uma instância 'open' que enxerga o grupo.
+// API do WhatsApp. Trocamos por uma instância 'open' que enxerga o grupo.
 // ============================================================================
 $firstGroupJid = '';
 foreach ($toSend as $tsRow) {
@@ -1691,7 +1748,7 @@ if ($firstGroupJid !== '') {
 // Ordem correta: (1) adiciona ao grupo quem ainda não está, (2) depois envia a
 // mensagem. Antes a mensagem saía primeiro e quem entrava depois não a recebia.
 // Só adiciona quem AINDA NÃO é membro (re-adicionar membros existentes ou o
-// próprio número derruba a sessão na Evolution). Lotes de 50 com pausa curta,
+// próprio número derruba a sessão na API do WhatsApp). Lotes de 50 com pausa curta,
 // no mesmo job (sem fila extra) — o worker não tem limite de tempo.
 // ============================================================================
 $addedTotal = 0;
@@ -1756,7 +1813,7 @@ foreach ($memberTargets as $addJid => $addList) {
                 $addedTotal += count($chunk);
             } else {
                 $addErrors += count($chunk);
-                error_log("[DISPATCH] $addJid: falha ao adicionar lote via '$addInstName': " . dispatch_evolution_error_text($addRes));
+                error_log("[DISPATCH] $addJid: falha ao adicionar lote via '$addInstName': " . dispatch_api_error_text($addRes));
             }
         }
         error_log("[DISPATCH] $addJid: $addedTotal novo(s) membro(s) adicionados antes do envio via '$addInstName'.");
@@ -1779,7 +1836,7 @@ $updOne = db()->prepare('UPDATE demand_dispatch_logs SET dispatch_status = :st, 
 // GARANTIR QUE A INSTÂNCIA REMETENTE SEJA ADMIN DO GRUPO
 // ----------------------------------------------------------------------------
 // Os grupos de captação são configurados como "announcement" (somente admins
-// publicam). Se a instância que vai ENVIAR não for admin do grupo, a Evolution
+// publicam). Se a instância que vai ENVIAR não for admin do grupo, a API do WhatsApp
 // aceita a requisição (HTTP 2xx) mas o WhatsApp DESCARTA a mensagem em silêncio
 // — foi exatamente o sintoma: "enviado" sem erro, mas nada chega no grupo.
 // Aqui garantimos que o número da instância remetente ($apiInstanceName) seja
@@ -1848,7 +1905,7 @@ foreach ($toSend as $row) {
 
     try {
         // Só envia por instância conectada E membro deste grupo (ver
-        // dispatch_pick_sender_for_group). Sem isso a Evolution responde
+        // dispatch_pick_sender_for_group). Sem isso a API do WhatsApp responde
         // "TypeError ... reading 'id'" quando a instância não está autenticada.
         $sendDiag = [];
         $pickedRow = dispatch_pick_sender_for_group($jid, $apiInstanceName, $instances ?? [], $baseUrl, $apiKey, $sendDiag);
@@ -1873,9 +1930,14 @@ foreach ($toSend as $row) {
         try {
             $res = $sendApi->sendTextToGroup($jid, $msgRow);
         } catch (Throwable $sendErr) {
-            // Timeout/erro de rede: a Evolution pode ter enviado mesmo assim.
+            // Timeout/erro de rede: a API do WhatsApp pode ter enviado mesmo assim.
             // NÃO reenvia (duplicaria); confere pelo token no histórico do grupo.
             error_log("[DISPATCH] Envio para $jid via '$sendInstName' sem resposta: " . $sendErr->getMessage() . " — verificando se a mensagem chegou...");
+            wa_event_log('warn', 'captacao', 'disparo_sem_resposta', [
+                'instance' => (string)$sendInstName, 'jid' => $jid,
+                'summary' => 'Envio da captação sem resposta do serviço: conferindo no grupo se a mensagem chegou (até 40 s)',
+                'error' => $sendErr,
+            ]);
             $capToken = preg_match('/#CAP\d+-[A-F0-9]+/', $msgRow, $tm) ? $tm[0] : '';
             $foundId = null;
             for ($chk = 0; $chk < 4 && $foundId === null; $chk++) {
@@ -1890,6 +1952,10 @@ foreach ($toSend as $row) {
                 throw $sendErr; // não chegou: trata como erro (catch externo)
             }
             error_log("[DISPATCH] ✅ Mensagem confirmada no grupo $jid apesar do timeout (id=" . ($foundId !== '' ? $foundId : '?') . ").");
+            wa_event_log('info', 'captacao', 'disparo_confirmado_apos_timeout', [
+                'instance' => (string)$sendInstName, 'jid' => $jid, 'message_id' => $foundId !== '' ? $foundId : null,
+                'summary' => 'A captação chegou no grupo apesar da falta de resposta (achada pelo token)',
+            ]);
             $res = ['status' => 201, 'json' => $foundId !== '' ? ['key' => ['id' => $foundId]] : null];
         }
         $ok = isset($res['status']) && (int)$res['status'] >= 200 && (int)$res['status'] < 300;
@@ -1943,6 +2009,12 @@ foreach ($toSend as $row) {
             }
             
             $updOne->execute(['st' => 'sent', 'err' => null, 'id' => $logId]);
+            // WhatsApp que enviou (a Lista de Espera abre a conversa por ele)
+            if (function_exists('demand_dispatch_ensure_log_instance_column') && demand_dispatch_ensure_log_instance_column()) {
+                try {
+                    db()->prepare('UPDATE demand_dispatch_logs SET instance_name = ? WHERE id = ?')->execute([(string)$sendInstName, $logId]);
+                } catch (Throwable $e) {}
+            }
             
             // Salvar external_message_id para vincular reações
             if ($externalMsgId) {
@@ -1952,6 +2024,12 @@ foreach ($toSend as $row) {
             
             $sent++;
             whatsapp_health_record((string)$sendInstName, 'send_ok', 'open', null);
+            wa_event_log('info', 'captacao', 'disparo_enviado', [
+                'instance' => (string)$sendInstName, 'jid' => $jid, 'message_id' => $externalMsgId,
+                'status' => preg_match('/#CAP\d+-[A-F0-9]+/', $msgRow, $tmEv) ? $tmEv[0] : null,
+                'summary' => 'Captação enviada ao grupo' . ($externalMsgId ? '' : ' (SEM o id da mensagem: reações dependem da busca pelo token)'),
+                'details' => ['disparo' => $logId ?? null, 'instanciaPadrao' => $apiInstanceName ?? null],
+            ]);
             
             // Salvar na chat_messages para aparecer no chat
             // O webhook pode ter gravado esta mensagem antes (mesmo key.id): não duplicar.
@@ -1971,15 +2049,25 @@ foreach ($toSend as $row) {
                 }
             }
         } else {
-            $errText = "[instância '$sendInstName'] " . dispatch_evolution_error_text($res);
+            $errText = "[instância '$sendInstName'] " . dispatch_api_error_text($res);
             $lastDispatchError = $errText;
             error_log("[DISPATCH] Falha definitiva ao enviar para '$jid': $errText");
             $updOne->execute(['st' => 'error', 'err' => mb_strimwidth($errText, 0, 255, '...'), 'id' => $logId]);
             $errCount++;
             whatsapp_health_record((string)$sendInstName, 'send_error', null, $errText);
+            wa_event_log('error', 'captacao', 'disparo_falhou', [
+                'instance' => (string)$sendInstName, 'jid' => $jid, 'http' => (int)($res['status'] ?? 0) ?: null,
+                'summary' => 'Captação NÃO enviada ao grupo: ' . mb_substr($errText, 0, 250),
+                'error' => $errText, 'details' => ['disparo' => $logId ?? null],
+            ]);
         }
     } catch (Throwable $e) {
         $lastDispatchError = $e->getMessage();
+        wa_event_log('error', 'captacao', 'disparo_falhou', [
+            'instance' => isset($sendInstName) ? (string)$sendInstName : null, 'jid' => $jid ?? null,
+            'summary' => 'Captação NÃO enviada ao grupo: ' . mb_substr($e->getMessage(), 0, 250),
+            'error' => $e, 'details' => ['disparo' => $logId ?? null],
+        ]);
         if (isset($sendInstName) && $sendInstName !== '') {
             whatsapp_health_record((string)$sendInstName, 'send_error', null, $e->getMessage());
         }

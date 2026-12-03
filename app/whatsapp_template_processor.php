@@ -110,7 +110,7 @@ function whatsapp_send_template(
     $message = whatsapp_process_variables($template['message_body'], $variables);
     
     // 3. Enviar mensagem de texto
-    $textResult = evolution_send_text($phone, $message);
+    $textResult = whatsapp_api_send_text($phone, $message);
     
     if (!$textResult['success']) {
         return [
@@ -134,7 +134,7 @@ function whatsapp_send_template(
         }
         
         // Enviar mídia
-        $mediaResult = evolution_send_media($phone, $filePath, $file['mime_type'], $file['file_name']);
+        $mediaResult = whatsapp_api_send_media($phone, $filePath, $file['mime_type'], $file['file_name']);
         
         if (!$mediaResult['success']) {
             $attachmentErrors[] = 'Erro ao enviar ' . $file['file_name'] . ': ' . $mediaResult['error'];
@@ -157,16 +157,16 @@ function whatsapp_send_template(
 }
 
 /**
- * Enviar texto via Evolution API
+ * Enviar texto via API do WhatsApp
  */
-function evolution_send_text(string $phone, string $message): array
+function whatsapp_api_send_text(string $phone, string $message): array
 {
-    $baseUrl = trim((string)admin_setting_get('evolution.base_url', ''));
-    $apiKey = (string)admin_setting_get('evolution.api_key', '');
-    $instance = trim((string)admin_setting_get('evolution.instance', 'multilife'));
+    $baseUrl = trim((string)wa_api_base_url());
+    $apiKey = (string)wa_api_key();
+    $instance = trim((string)wa_default_instance());
     
     if ($baseUrl === '' || $apiKey === '') {
-        return ['success' => false, 'error' => 'Evolution API não configurada'];
+        return ['success' => false, 'error' => 'API do WhatsApp não configurada'];
     }
     
     $url = rtrim($baseUrl, '/') . '/message/sendText/' . $instance;
@@ -179,37 +179,28 @@ function evolution_send_text(string $phone, string $message): array
         'textMessage' => ['text' => $message],
     ];
     
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        'Content-Type: application/json',
-        'apikey: ' . $apiKey
-    ]);
-    
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    $rawRes = wa_raw_request('POST', $url, $payload, 30);
+    $response = $rawRes['body'];
+    $httpCode = $rawRes['status'];
     
     if ($httpCode !== 200 && $httpCode !== 201) {
-        return ['success' => false, 'error' => 'HTTP ' . $httpCode . ': ' . $response];
+        return ['success' => false, 'error' => 'HTTP ' . $httpCode . ': ' . wa_api_error_message(['status' => $httpCode, 'json' => $rawRes['json'], 'body_raw' => $response !== '' ? $response : $rawRes['error']])];
     }
     
     return ['success' => true, 'response' => $response];
 }
 
 /**
- * Enviar mídia via Evolution API
+ * Enviar mídia via API do WhatsApp
  */
-function evolution_send_media(string $phone, string $filePath, string $mimeType, string $fileName): array
+function whatsapp_api_send_media(string $phone, string $filePath, string $mimeType, string $fileName): array
 {
-    $baseUrl = trim((string)admin_setting_get('evolution.base_url', ''));
-    $apiKey = (string)admin_setting_get('evolution.api_key', '');
-    $instance = trim((string)admin_setting_get('evolution.instance', 'multilife'));
+    $baseUrl = trim((string)wa_api_base_url());
+    $apiKey = (string)wa_api_key();
+    $instance = trim((string)wa_default_instance());
     
     if ($baseUrl === '' || $apiKey === '') {
-        return ['success' => false, 'error' => 'Evolution API não configurada'];
+        return ['success' => false, 'error' => 'API do WhatsApp não configurada'];
     }
     
     $url = rtrim($baseUrl, '/') . '/message/sendMedia/' . $instance;
@@ -230,22 +221,18 @@ function evolution_send_media(string $phone, string $filePath, string $mimeType,
         'media' => 'data:' . $mimeType . ';base64,' . $base64
     ];
     
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        'Content-Type: application/json',
-        'apikey: ' . $apiKey
-    ]);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 60); // Timeout maior para upload
-    
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    // Arquivo grande vai por link (a hospedagem recusa pedidos acima de ~1 MB)
+    $payload['media'] = wa_media_for_api($payload['media']);
+    try {
+        $rawRes = wa_raw_request('POST', $url, $payload, 120);
+    } finally {
+        wa_media_outbox_release($payload['media']);
+    }
+    $response = $rawRes['body'];
+    $httpCode = $rawRes['status'];
     
     if ($httpCode !== 200 && $httpCode !== 201) {
-        return ['success' => false, 'error' => 'HTTP ' . $httpCode . ': ' . $response];
+        return ['success' => false, 'error' => 'HTTP ' . $httpCode . ': ' . wa_api_error_message(['status' => $httpCode, 'json' => $rawRes['json'], 'body_raw' => $response !== '' ? $response : $rawRes['error']])];
     }
     
     return ['success' => true, 'response' => $response];

@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * Monitor de conexão real do WhatsApp (watchdog da Evolution).
+ * Monitor de conexão real do WhatsApp (watchdog da API do WhatsApp).
  * Lê o veredito de cada instância, faz 1 reconexão automática quando a conexão
  * fica "zumbi" e avisa o time quando não resolve (ver app/whatsapp_watchdog.php).
  *
@@ -14,4 +14,9 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/_bootstrap.php';
 
+// Mantém o serviço WhatsApp ligado/configurado (ver app/whatsapp_api.php)
+$h = wa_service_keepalive(true);
+if (is_array($h)) {
+    echo 'serviço WhatsApp: ' . ($h['ok'] ? 'no ar (' . ($h['data']['phase'] ?? '') . ')' : 'sem resposta: ' . $h['error']) . "\n";
+}
 echo wa_watchdog_tick(true) . "\n";

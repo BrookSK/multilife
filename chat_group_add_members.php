@@ -15,14 +15,14 @@ if (empty($groupId) || empty($participants)) {
     exit;
 }
 
-$baseUrl = admin_setting_get('evolution.base_url');
-$apiKey = admin_setting_get('evolution.api_key');
+$baseUrl = wa_api_base_url();
+$apiKey = wa_api_key();
 $_currentUserId = (int)($_SESSION['auth_user_id'] ?? 0);
 $_userInst = whatsapp_get_user_instance($_currentUserId);
-$instanceName = $_userInst ? $_userInst['instance_name'] : admin_setting_get('evolution.instance');
+$instanceName = $_userInst ? $_userInst['instance_name'] : wa_default_instance();
 
 if (empty($baseUrl) || empty($apiKey) || empty($instanceName)) {
-    flash_set('error', 'Evolution API não configurada.');
+    flash_set('error', 'API do WhatsApp não configurada.');
     header('Location: /chat_manage_group.php?id=' . urlencode($groupId));
     exit;
 }
@@ -41,26 +41,32 @@ try {
         'participants' => $formattedParticipants
     ];
     
-    $ch = curl_init($baseUrl . '/group/updateParticipant/' . urlencode($instanceName) . '/add');
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        'apikey: ' . $apiKey,
-        'Content-Type: application/json'
-    ]);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    $payload['action'] = 'add';
+    $payload['forceInvite'] = true; // API oficial: convite pedido de propósito sai mesmo se já foi enviado antes
+    $rawRes = wa_raw_request('POST', $baseUrl . '/group/updateParticipant/' . urlencode($instanceName) . '/add', $payload, 90);
+    $httpCode = $rawRes['status'];
     
     if ($httpCode === 200 || $httpCode === 201) {
-        flash_set('success', 'Participantes adicionados com sucesso!');
+        $j = is_array($rawRes['json'] ?? null) ? $rawRes['json'] : [];
+        if (wa_provider_can('group_add_members')) {
+            $msg = 'Participantes adicionados com sucesso!';
+        } else {
+            $msg = 'Convite com o link do grupo enviado para ' . (int)($j['invitesSent'] ?? count($formattedParticipants)) . ' pessoa(s). Elas entram no grupo ao tocar no link.';
+            $why = function_exists('wa_cgl_reasons_text') ? wa_cgl_reasons_text((array)($j['skippedReasons'] ?? [])) : '';
+            if ($why !== '') {
+                $msg .= ' Não convidados: ' . $why . '.';
+            }
+            if (!empty($j['partsCreated'])) {
+                $msg .= ' O grupo encheu: ' . (int)$j['partsCreated'] . ' parte(s) nova(s) criada(s) na Meta (no sistema continua um grupo só).';
+            }
+            if (!empty($j['failed'])) {
+                $msg .= ' ' . count((array)$j['failed']) . ' com erro: ' . (string)($j['failed'][0]['error'] ?? '');
+            }
+        }
+        flash_set('success', $msg);
         audit_log('update', 'chat_groups', $groupId, null, ['action' => 'add_members', 'participants' => $formattedParticipants]);
     } else {
-        flash_set('error', 'Erro ao adicionar participantes. Código: ' . $httpCode);
+        flash_set('error', 'Erro ao adicionar participantes: ' . wa_api_error_message(['status' => $httpCode, 'json' => $rawRes['json'], 'body_raw' => $rawRes['body'] !== '' ? $rawRes['body'] : $rawRes['error']]));
     }
 } catch (Exception $e) {
     flash_set('error', 'Erro: ' . $e->getMessage());

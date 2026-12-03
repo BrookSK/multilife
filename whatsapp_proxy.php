@@ -1,0 +1,294 @@
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/app/bootstrap.php';
+
+auth_require_login();
+rbac_require_permission('admin.settings.manage');
+
+header('Content-Type: application/json');
+
+$action = $_GET['action'] ?? '';
+$instanceName = $_GET['instance'] ?? '';
+
+$baseUrl = trim((string)wa_api_base_url());
+$apiKey = trim((string)wa_api_key());
+
+if (empty($baseUrl) || empty($apiKey)) {
+    echo json_encode(['error' => 'API do WhatsApp não configurada']);
+    exit;
+}
+
+if (empty($instanceName)) {
+    echo json_encode(['error' => 'Nome da instância não informado']);
+    exit;
+}
+
+/**
+ * Configura webhook na instância via POST /webhook/set/{instance}
+ * Formato v2.3: body deve conter { "webhook": { ... } }
+ */
+function configureWebhook(string $baseUrl, string $apiKey, string $instanceName): bool
+{
+    // EndereÃ§o configurado em ConfiguraÃ§Ãµes â†’ WhatsApp ConexÃ£o (ou o do sistema)
+    $webhookUrl = whatsapp_webhook_public_url();
+
+    // Configuração única (modelo helpdeskON): app/whatsapp_webhook_config.php
+    $payload = whatsapp_webhook_payload($webhookUrl);
+
+    $url = $baseUrl . '/webhook/set/' . urlencode($instanceName);
+    $httpCode = wa_raw_request('POST', $url, $payload, 15)['status'];
+
+    return ($httpCode >= 200 && $httpCode < 300);
+}
+
+try {
+    switch ($action) {
+
+        case 'connect':
+            // Instância que ainda não existe no serviço (ex.: vinda da Evolution): cria
+            wa_service_ensure_instance($instanceName);
+            // Configurar webhook antes de conectar
+            configureWebhook($baseUrl, $apiKey, $instanceName);
+            // Gerar QR Code
+            $url = $baseUrl . '/instance/connect/' . urlencode($instanceName);
+            break;
+
+        case 'status':
+            $url = $baseUrl . '/instance/connectionState/' . urlencode($instanceName);
+            break;
+
+        case 'logout':
+            if (!wa_provider_can('logout')) {
+                echo json_encode(['success' => false, 'message' => wa_provider_cannot_reason('logout')], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            $url = $baseUrl . '/instance/logout/' . urlencode($instanceName);
+            $rawRes = wa_raw_request('DELETE', $url, null, 30);
+            $response = $rawRes['body'];
+            $httpCode = $rawRes['status'];
+            
+            // Atualizar status na tabela
+            if ($httpCode >= 200 && $httpCode < 300) {
+                whatsapp_update_connection_status($instanceName, 'disconnected');
+            }
+            
+            echo json_encode([
+                'success' => ($httpCode >= 200 && $httpCode < 300),
+                'message' => ($httpCode >= 200 && $httpCode < 300) ? 'Desconectado' : 'Erro: ' . $httpCode,
+            ]);
+            exit;
+
+        case 'provision':
+            // 1. Criar instância (na integração das telas de número: conversas, ou grupos se as conversas são a API oficial)
+            if (wa_connect_provider() === 'cloud') {
+                echo json_encode(['success' => false, 'error' => 'Na API oficial o número é cadastrado em Configurações → WhatsApp → API oficial (sem QR Code).'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            // Duas integrações com QR Code em uso (ex.: conversas no Baileys, grupos no GOWA): a tela escolhe
+            $newProvider = (string)($_GET['provider'] ?? '');
+            if (!in_array($newProvider, wa_qr_providers_in_use(), true)) {
+                $newProvider = wa_connect_provider();
+            }
+            wa_route_new_instance($instanceName, $newProvider);
+            $createPayload = [
+                'instanceName' => $instanceName,
+                'qrcode' => true,
+                'integration' => 'WHATSAPP-BAILEYS',
+            ];
+            $rawRes = wa_raw_request('POST', $baseUrl . '/instance/create', $createPayload, 30);
+            $response = $rawRes['body'];
+            $httpCode = $rawRes['status'];
+
+            if ($httpCode < 200 || $httpCode >= 300) {
+                // Se 403 ou 409 = instância já existe na API do WhatsApp (foi removida do sistema mas não da API)
+                // Tratar como sucesso e continuar (vai gerar QR Code no passo de connect)
+                if ($httpCode === 403 || $httpCode === 409) {
+                    error_log("[WHATSAPP_PROXY] Instância '$instanceName' já existe na API do WhatsApp (HTTP $httpCode). Reaproveitando.");
+                } else {
+                    echo json_encode(['success' => false, 'error' => 'Falha ao criar instância. Código: ' . $httpCode, 'response' => $response]);
+                    exit;
+                }
+            }
+
+            // 2. Configurar webhook
+            $whOk = configureWebhook($baseUrl, $apiKey, $instanceName);
+            
+            // 3. Registrar instância na tabela whatsapp_instances (se não existir ou reativar se inactive)
+            try {
+                $existsStmt = db()->prepare("SELECT id, status FROM whatsapp_instances WHERE instance_name = :name LIMIT 1");
+                $existsStmt->execute(['name' => $instanceName]);
+                $existingRow = $existsStmt->fetch();
+                if (!$existingRow) {
+                    // Determinar se é a primeira instância (marcar como default)
+                    $countStmt = db()->prepare("SELECT COUNT(*) FROM whatsapp_instances WHERE status = 'active'");
+                    $countStmt->execute();
+                    $isFirst = ((int)$countStmt->fetchColumn() === 0);
+                    
+                    $insStmt = db()->prepare("INSERT INTO whatsapp_instances (instance_name, status, is_default, connection_status, created_by) VALUES (:name, 'active', :def, 'disconnected', :uid)");
+                    $insStmt->execute([
+                        'name' => $instanceName,
+                        'def' => $isFirst ? 1 : 0,
+                        'uid' => $_SESSION['auth_user_id'] ?? null,
+                    ]);
+                    error_log("[WHATSAPP_PROXY] Instância '$instanceName' registrada na tabela whatsapp_instances");
+                } elseif ($existingRow['status'] === 'inactive') {
+                    // Reativar instância que foi removida anteriormente
+                    $reactStmt = db()->prepare("UPDATE whatsapp_instances SET status = 'active', connection_status = 'disconnected' WHERE instance_name = :name");
+                    $reactStmt->execute(['name' => $instanceName]);
+                    error_log("[WHATSAPP_PROXY] Instância '$instanceName' reativada");
+                }
+            } catch (Throwable $e) {
+                error_log("[WHATSAPP_PROXY] Erro ao registrar instância: " . $e->getMessage());
+            }
+            // Número criado em integração diferente da das conversas (ex.: grupos): fica marcado nela
+            wa_instance_provider_remember($instanceName, $newProvider);
+            wa_route_new_instance('', '');
+
+            $decoded = json_decode($response, true);
+            echo json_encode([
+                'success' => true,
+                'instance' => $instanceName,
+                'data' => $decoded,
+                'webhook_configured' => $whOk,
+            ]);
+            exit;
+
+        case 'debug_webhook':
+            // Testa o endpoint de webhook e retorna resultado
+            $whUrl = whatsapp_webhook_public_url();
+
+            // Configuração única (modelo helpdeskON): app/whatsapp_webhook_config.php
+            $payload = whatsapp_webhook_payload($whUrl);
+
+            // POST /webhook/set/{instance} com wrapper
+            $testUrl = $baseUrl . '/webhook/set/' . urlencode($instanceName);
+            $raw1 = wa_raw_request('POST', $testUrl, $payload, 10);
+            $r1 = $raw1['body'];
+            $c1 = $raw1['status'];
+
+            // GET /webhook/find/{instance} (ver webhook atual)
+            $findUrl = $baseUrl . '/webhook/find/' . urlencode($instanceName);
+            $raw2 = wa_raw_request('GET', $findUrl, null, 10);
+            $r2 = $raw2['body'];
+            $c2 = $raw2['status'];
+
+            echo json_encode([
+                'webhook_url' => $whUrl,
+                'set_result' => ['method' => 'POST', 'url' => $testUrl, 'code' => $c1, 'response' => $r1, 'payload_sent' => $payload],
+                'find_result' => ['method' => 'GET', 'url' => $findUrl, 'code' => $c2, 'response' => $r2],
+            ], JSON_PRETTY_PRINT);
+            exit;
+
+        default:
+            echo json_encode(['error' => 'Ação inválida']);
+            exit;
+    }
+
+    // Executar request para connect/status
+    $rawRes = wa_raw_request('GET', $url, null, 30);
+    $response = $rawRes['body'];
+    $httpCode = $rawRes['status'];
+
+    if ($httpCode >= 200 && $httpCode < 300) {
+        if ($action === 'status') {
+            $decoded = json_decode($response, true);
+            if (!is_array($decoded)) {
+                $decoded = [];
+            }
+            if (isset($decoded['instance']['state'])) {
+                $decoded['state'] = $decoded['instance']['state'];
+            }
+            
+            // AUTO-PREENCHER: Quando instância está conectada, buscar e salvar o número automaticamente
+            $connState = $decoded['state'] ?? ($decoded['instance']['state'] ?? '');
+            // QR Code recém-lido com número que já está em outra instância: conexão desfeita
+            $dupGuard = ($connState === 'open' || $connState === 'connected') && wa_pairing_pending($instanceName)
+                ? wa_pairing_guard($instanceName, (string)($decoded['instance']['owner'] ?? ($decoded['owner'] ?? '')))
+                : null;
+            if ($dupGuard && $dupGuard['blocked']) {
+                $connState = 'close';
+                $decoded['state'] = 'close';
+                if (isset($decoded['instance']) && is_array($decoded['instance'])) {
+                    $decoded['instance']['state'] = 'close';
+                }
+            }
+            if ($connState === 'open' || $connState === 'connected') {
+                // Tentar extrair o número do owner da resposta
+                $ownerNumber = '';
+                if (isset($decoded['instance']['owner'])) {
+                    $ownerNumber = (string)$decoded['instance']['owner'];
+                } elseif (isset($decoded['owner'])) {
+                    $ownerNumber = (string)$decoded['owner'];
+                }
+                // Limpar o número (pode vir como "5517991253062@s.whatsapp.net" ou só dígitos)
+                $ownerNumber = preg_replace('/@.*$/', '', $ownerNumber);
+                $ownerNumber = preg_replace('/\D+/', '', $ownerNumber);
+                
+                // Se não veio na resposta do connectionState, tentar buscar via fetchInstances
+                if ($ownerNumber === '') {
+                    $fetchUrl = $baseUrl . '/instance/fetchInstances?instanceName=' . urlencode($instanceName);
+                    $rawFetch = wa_raw_request('GET', $fetchUrl, null, 10);
+                    $fetchResp = $rawFetch['body'];
+                    $fetchCode = $rawFetch['status'];
+                    
+                    if ($fetchCode >= 200 && $fetchCode < 300) {
+                        $fetchData = json_decode($fetchResp, true);
+                        if (is_array($fetchData)) {
+                            // fetchInstances retorna array de instâncias
+                            $instData = $fetchData[0] ?? $fetchData;
+                            if (isset($instData['instance'])) {
+                                $instData = $instData['instance'];
+                            }
+                            $ownerNumber = (string)($instData['owner'] ?? $instData['ownerJid'] ?? '');
+                            $ownerNumber = preg_replace('/@.*$/', '', $ownerNumber);
+                            $ownerNumber = preg_replace('/\D+/', '', $ownerNumber);
+                        }
+                    }
+                }
+                
+                // Salvar o número e status na tabela whatsapp_instances
+                if ($ownerNumber !== '' && strlen($ownerNumber) >= 10) {
+                    // Formatar com DDI se necessário
+                    if (strlen($ownerNumber) === 10 || strlen($ownerNumber) === 11) {
+                        $ownerNumber = '55' . $ownerNumber;
+                    }
+                    whatsapp_update_connection_status($instanceName, 'connected', $ownerNumber);
+                    error_log("[WHATSAPP_PROXY] Auto-preenchido número para instância '$instanceName': $ownerNumber");
+                } else {
+                    // Ao menos atualizar o status de conexão
+                    whatsapp_update_connection_status($instanceName, 'connected');
+                }
+            } elseif ($connState === 'close' || $connState === 'disconnected') {
+                whatsapp_update_connection_status($instanceName, 'disconnected');
+            } elseif ($connState === 'connecting') {
+                whatsapp_update_connection_status($instanceName, 'connecting');
+            }
+
+            // Conexão real (watchdog, cache de 60 s) e aviso de número duplicado
+            $decoded['watchdog'] = wa_watchdog_public($instanceName);
+            $dupNote = wa_pairing_duplicate_note($instanceName);
+            if ($dupNote !== null) {
+                $decoded['duplicate'] = ['message' => $dupNote];
+            }
+            
+            echo json_encode($decoded);
+        } else {
+            if ($action === 'connect') {
+                // QR Code gerado pelo sistema: confere o número quando for lido
+                $connDecoded = json_decode((string)$response, true);
+                if (is_array($connDecoded) && wa_connect_response_has_qr($connDecoded)) {
+                    wa_pairing_mark($instanceName);
+                }
+            }
+            echo $response;
+        }
+    } elseif ($httpCode === 404) {
+        echo json_encode(['error' => 'instance_not_found', 'code' => 404, 'instance' => $instanceName]);
+    } else {
+        echo json_encode(['error' => 'Erro na API API do WhatsApp. Código: ' . $httpCode, 'response' => $response]);
+    }
+} catch (Exception $e) {
+    echo json_encode(['error' => 'Erro: ' . $e->getMessage()]);
+}

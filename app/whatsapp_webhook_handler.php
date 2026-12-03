@@ -3,12 +3,12 @@
 declare(strict_types=1);
 
 /**
- * Recebimento do webhook da Evolution (modelo do helpdeskON).
+ * Recebimento do webhook da API do WhatsApp (modelo do helpdeskON).
  *
  * Fluxo: o webhook decodifica o evento e chama wa_webhook_handle(). Cada mensagem
  * passa por UM processamento (wa_wh_process_message): identifica o tipo, grava a
  * mídia, deduplica pelo id da mensagem do WhatsApp e grava em chat_messages e
- * chat_contacts. Roda depois que o webhook já respondeu 200 à Evolution (fila
+ * chat_contacts. Roda depois que o webhook já respondeu 200 à API do WhatsApp (fila
  * em app/whatsapp_webhook_inbox.php).
  *
  * Particularidades do multilife mantidas:
@@ -29,6 +29,21 @@ function wa_webhook_handle(array $payload): void
     // Usado pelos helpers (rastreio, mídia, LID)
     $GLOBALS['_webhookInstanceName'] = $instance !== '' ? $instance : null;
 
+    // API oficial: situação de envio, grupos, modelos e avisos da conta (app/whatsapp_cloud_inbound.php)
+    if (str_starts_with($event, 'cloud.')) {
+        if (function_exists('wa_cloud_handle_event')) {
+            wa_cloud_handle_event($event, $payload);
+        }
+        return;
+    }
+    // GOWA: grupos, aparelho desconectado/bloqueado, ligações (app/whatsapp_gowa_inbound.php)
+    if (str_starts_with($event, 'gowa.')) {
+        if (function_exists('wa_gowa_handle_event')) {
+            wa_gowa_handle_event($event, $payload);
+        }
+        return;
+    }
+
     // Saúde da conexão (connection.update / qrcode.updated)
     if (function_exists('whatsapp_health_handle_webhook')
         && whatsapp_health_handle_webhook($event, $instance, $payload)) {
@@ -37,7 +52,15 @@ function wa_webhook_handle(array $payload): void
 
     // Confirma o disparo de captação quando o eco da mensagem chega ao grupo
     if (function_exists('demand_dispatch_confirm_from_webhook')) {
-        try { demand_dispatch_confirm_from_webhook($event, $payload); } catch (Throwable $e) {}
+        try {
+            demand_dispatch_confirm_from_webhook($event, $payload);
+        } catch (Throwable $e) {
+            wa_event_log('error', 'captacao', 'confirmar_disparo_falhou', [
+                'instance' => $instance !== '' ? $instance : null, 'status' => $event,
+                'summary' => 'Erro ao confirmar o disparo de captação pelo eco da mensagem: ' . mb_substr($e->getMessage(), 0, 200),
+                'error' => $e,
+            ]);
+        }
     }
 
     switch ($event) {
@@ -82,7 +105,7 @@ function wa_wh_message_list($data): array
 
 /**
  * JID da conversa (número real). O WhatsApp pode identificar o contato por um
- * LID (@lid); a Evolution manda o número em remoteJidAlt/senderPn.
+ * LID (@lid); a API do WhatsApp manda o número em remoteJidAlt/senderPn.
  */
 function wa_wh_resolve_jid(array $key, bool $fromMe): string
 {
@@ -259,7 +282,7 @@ function wa_wh_context(array $m): array
     return $out;
 }
 
-/** Grava a mídia (base64 do payload, ou baixada pela Evolution). Retorna a URL local. */
+/** Grava a mídia (base64 do payload, ou baixada pela API do WhatsApp). Retorna a URL local. */
 function wa_wh_store_media(string $instance, array $msg, array $message, array $parsed): ?string
 {
     $b64 = (string)($message['base64'] ?? ($msg['message']['base64'] ?? ($msg['base64'] ?? '')));
@@ -273,13 +296,59 @@ function wa_wh_store_media(string $instance, array $msg, array $message, array $
             }
             $name = uniqid('chat_', true) . '.' . $ext;
             if (@file_put_contents($dir . '/' . $name, $bin) !== false) {
-                return '/uploads/chat_media/' . date('Y-m') . '/' . $name;
+                $url = '/uploads/chat_media/' . date('Y-m') . '/' . $name;
+                wa_media_log_saved($msg, $parsed, $bin, $url, 'webhook');
+                return $url;
             }
+            wa_event_log('error', 'midia', 'gravar_arquivo_falhou', [
+                'jid' => $msg['key']['remoteJid'] ?? null, 'message_id' => $msg['key']['id'] ?? null, 'status' => (string)$parsed['type'],
+                'summary' => 'Não foi possível gravar a mídia recebida na pasta uploads/chat_media (permissão/espaço em disco)',
+                'details' => ['pasta' => $dir, 'kb' => round(strlen($bin) / 1024)],
+            ]);
+        } else {
+            wa_event_log('warn', 'midia', 'base64_invalido', [
+                'jid' => $msg['key']['remoteJid'] ?? null, 'message_id' => $msg['key']['id'] ?? null,
+                'summary' => 'A mídia veio no webhook com base64 inválido: tentando baixar pelo serviço',
+            ]);
         }
     }
-    // Sem base64 no payload: pede o arquivo à Evolution
-    $fetched = chat_evolution_fetch_media($msg, $instance);
-    return $fetched['url'] ?? null;
+    // Sem base64 no payload: pede o arquivo à API do WhatsApp
+    $fetched = chat_wa_fetch_media($msg, $instance);
+    $url = $fetched['url'] ?? null;
+    wa_event_log($url ? 'debug' : 'error', 'midia', $url ? 'baixada_pelo_sistema' : 'midia_perdida', [
+        'jid' => $msg['key']['remoteJid'] ?? null, 'message_id' => $msg['key']['id'] ?? null, 'status' => (string)$parsed['type'],
+        'summary' => $url
+            ? 'Mídia baixada do serviço pelo sistema (não veio junto no webhook)'
+            : 'Mídia NÃO ficou disponível: não veio no webhook e o download pelo serviço falhou (a mensagem fica sem o arquivo)',
+        'details' => ['mime' => $parsed['mime'] ?? null, 'arquivo' => $parsed['filename'] ?? null, 'tamanho' => $parsed['size'] ?? null],
+    ]);
+    return $url;
+}
+
+/**
+ * Log da mídia gravada: tamanho, tipo real pelo conteúdo e se a imagem abre.
+ * Imagem que não abre (conteúdo que não é imagem) vira aviso, com os primeiros bytes.
+ */
+function wa_media_log_saved(array $msg, array $parsed, string $bin, string $url, string $via): void
+{
+    if (!function_exists('wa_event_log')) {
+        return;
+    }
+    $real = '';
+    if (function_exists('finfo_open')) {
+        $fi = @finfo_open(FILEINFO_MIME_TYPE);
+        $real = $fi ? (string)@finfo_buffer($fi, $bin) : '';
+    }
+    $isImage = in_array((string)$parsed['type'], ['image', 'sticker'], true);
+    $opens = !$isImage || @getimagesizefromstring($bin) !== false || str_starts_with($real, 'image/');
+    wa_event_log($opens ? 'debug' : 'warn', 'midia', $opens ? 'midia_gravada' : 'imagem_invalida', [
+        'jid' => $msg['key']['remoteJid'] ?? null, 'message_id' => $msg['key']['id'] ?? null, 'status' => (string)$parsed['type'],
+        'summary' => $opens
+            ? 'Mídia gravada (' . round(strlen($bin) / 1024) . ' KB, ' . ($real !== '' ? $real : (string)$parsed['mime']) . ', via ' . $via . '): ' . $url
+            : 'A imagem recebida foi gravada mas NÃO é uma imagem válida (' . ($real !== '' ? $real : 'tipo desconhecido') . ', ' . round(strlen($bin) / 1024) . ' KB): ' . $url,
+        'details' => ['url' => $url, 'bytes' => strlen($bin), 'tipoReal' => $real, 'tipoInformado' => $parsed['mime'] ?? null, 'via' => $via,
+            'inicio' => bin2hex(substr($bin, 0, 16))],
+    ]);
 }
 
 function wa_wh_media_ext(string $mime, string $filename, string $type): string
@@ -313,7 +382,7 @@ function wa_wh_process_message(string $instance, array $msg, string $event): voi
     }
 
     $message = wa_wh_unwrap(is_array($msg['message'] ?? null) ? $msg['message'] : []);
-    $ts = chat_evolution_record_ts($msg);
+    $ts = chat_wa_record_ts($msg);
     if ($ts <= 0) {
         $ts = time();
     }
@@ -335,10 +404,21 @@ function wa_wh_process_message(string $instance, array $msg, string $event): voi
         if ($targetId !== '' && isset($proto['editedMessage']) && is_array($proto['editedMessage'])) {
             $edited = wa_wh_parse_content(wa_wh_unwrap($proto['editedMessage']));
             if ($edited && $edited['type'] === 'text') {
-                db()->prepare('UPDATE chat_messages SET message_text = ? WHERE external_message_id = ?')->execute([$edited['text'], $targetId]);
+                $up = db()->prepare('UPDATE chat_messages SET message_text = ? WHERE external_message_id = ?');
+                $up->execute([$edited['text'], $targetId]);
+                wa_event_log('info', 'processamento', 'mensagem_editada', [
+                    'jid' => $rawJid, 'message_id' => $targetId, 'status' => $event,
+                    'summary' => 'Mensagem editada' . ($fromMe ? ' (por nós)' : ' pelo contato') . ($up->rowCount() ? ': texto atualizado no chat' : ': não estava no chat do sistema'),
+                    'details' => ['novoTexto' => mb_substr((string)$edited['text'], 0, 300)],
+                ]);
             }
         } elseif ($targetId !== '' && (($proto['type'] ?? null) === 'REVOKE' || ($proto['type'] ?? null) === 0)) {
-            db()->prepare('DELETE FROM chat_messages WHERE external_message_id = ?')->execute([$targetId]);
+            $del = db()->prepare('DELETE FROM chat_messages WHERE external_message_id = ?');
+            $del->execute([$targetId]);
+            wa_event_log('info', 'processamento', 'mensagem_apagada', [
+                'jid' => $rawJid, 'message_id' => $targetId, 'status' => $event,
+                'summary' => 'Mensagem apagada para todos' . ($fromMe ? ' (por nós)' : ' pelo contato') . ($del->rowCount() ? ': removida do chat do sistema' : ': não estava no chat do sistema'),
+            ]);
         }
         return;
     }
@@ -463,9 +543,9 @@ function wa_wh_dispatch_by_token(string $text, string $targetId): ?array
  * Disparo de captação da mensagem reagida (id = key.id da mensagem), nesta ordem:
  *  1. id gravado no disparo (demand_dispatch_logs.external_message_id);
  *  2. texto da mensagem no chat do sistema, pelo token #CAP;
- *  3. GRUPO: texto da mensagem direto no WhatsApp (Evolution, últimas mensagens
+ *  3. GRUPO: texto da mensagem direto no WhatsApp (API do WhatsApp, últimas mensagens
  *     do grupo), pelo token #CAP. Cobre o disparo que ficou sem o id da mensagem
- *     (timeout da Evolution) e cuja cópia no chat também ficou sem o id: antes a
+ *     (timeout da API do WhatsApp) e cuja cópia no chat também ficou sem o id: antes a
  *     reação era gravada como "msg não é captação" e o interesse se perdia.
  */
 function wa_wh_find_dispatch_for_message(string $targetId, string $chatJid, string $instanceName): ?array
@@ -480,6 +560,14 @@ function wa_wh_find_dispatch_for_message(string $targetId, string $chatJid, stri
         return $dispatch;
     }
 
+    // Captação enviada direto ao profissional (API oficial): resposta "Tenho interesse" ou reação
+    if (function_exists('demand_dispatch_direct_find')) {
+        $dispatch = demand_dispatch_direct_find($targetId);
+        if ($dispatch) {
+            return $dispatch;
+        }
+    }
+
     $stM = db()->prepare('SELECT message_text FROM chat_messages WHERE external_message_id = ? LIMIT 1');
     $stM->execute([$targetId]);
     $dispatch = wa_wh_dispatch_by_token((string)($stM->fetchColumn() ?: ''), $targetId);
@@ -490,21 +578,26 @@ function wa_wh_find_dispatch_for_message(string $targetId, string $chatJid, stri
     if (strpos($chatJid, '@g.us') === false || $instanceName === '') {
         return null;
     }
-    // Só grupos que o sistema usa em captação (evita consultar a Evolution à toa).
+    // Só grupos que o sistema usa em captação (evita consultar a API do WhatsApp à toa).
     $stG = db()->prepare("SELECT 1 FROM whatsapp_groups WHERE evolution_group_jid = ? LIMIT 1");
     $stG->execute([$chatJid]);
     if (!$stG->fetchColumn()) {
         return null;
     }
     try {
-        $api = new EvolutionApiV1(
-            (string)admin_setting_get('evolution.base_url', ''),
-            (string)admin_setting_get('evolution.api_key', ''),
+        $api = new WhatsAppApi(
+            (string)wa_api_base_url(),
+            (string)wa_api_key(),
             $instanceName
         );
         $res = $api->findRecentMessages($chatJid, 60, 6);
     } catch (Throwable $e) {
-        error_log('[WEBHOOK] reação: falha ao buscar a mensagem na Evolution: ' . $e->getMessage());
+        error_log('[WEBHOOK] reação: falha ao buscar a mensagem na API do WhatsApp: ' . $e->getMessage());
+        wa_event_log('error', 'captacao', 'busca_mensagem_reagida_falhou', [
+            'instance' => $instanceName, 'jid' => $chatJid, 'message_id' => $targetId,
+            'summary' => 'Reação em grupo de captação: não deu para buscar a mensagem reagida no serviço (o interesse pode ter se perdido)',
+            'error' => $e,
+        ]);
         return null;
     }
     $j = is_array($res['json'] ?? null) ? $res['json'] : [];
@@ -562,7 +655,7 @@ function wa_wh_handle_reaction(string $rawJid, array $reaction, bool $fromMe, st
     $chatJid = chat_store_normalize_jid(strpos($reactedJid, '@g.us') !== false ? $reactedJid : $rawJid);
 
     // Eventos podem chegar de novo e fora de hora (botão "Sincronizar" reenvia o que
-    // ficou na Evolution): uma reação/remoção ANTIGA nunca desfaz uma mais nova.
+    // ficou na API do WhatsApp): uma reação/remoção ANTIGA nunca desfaz uma mais nova.
     if ($emoji === '') {
         db()->prepare('DELETE FROM chat_reactions WHERE message_id = ? AND reactor_jid = ?
                        AND (reaction_timestamp IS NULL OR reaction_timestamp <= ?)')->execute([$targetId, $reactor, $ts]);
@@ -644,7 +737,13 @@ function wa_wh_handle_delete($data): void
     $ids = array_values(array_unique($ids));
     if ($ids) {
         $ph = implode(',', array_fill(0, count($ids), '?'));
-        db()->prepare("DELETE FROM chat_messages WHERE external_message_id IN ($ph)")->execute($ids);
+        $del = db()->prepare("DELETE FROM chat_messages WHERE external_message_id IN ($ph)");
+        $del->execute($ids);
+        wa_event_log('info', 'processamento', 'mensagem_apagada', [
+            'message_id' => $ids[0], 'jid' => $data['key']['remoteJid'] ?? ($data['remoteJid'] ?? null), 'status' => 'messages.delete',
+            'summary' => count($ids) . ' mensagem(ns) apagada(s) no WhatsApp: ' . $del->rowCount() . ' removida(s) do chat do sistema',
+            'details' => ['ids' => array_slice($ids, 0, 20)],
+        ]);
     }
 }
 

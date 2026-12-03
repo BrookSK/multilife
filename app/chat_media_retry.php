@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * Mídia que não chegou (mensagem gravada sem o arquivo, aparece como "[Imagem]").
  *
- * Isso acontece quando a Evolution não manda o arquivo junto com a mensagem e
+ * Isso acontece quando a API do WhatsApp não manda o arquivo junto com a mensagem e
  * também não entrega na hora em que o webhook pede (getBase64FromMediaMessage).
  * Antes o sistema tentava uma vez só. Agora:
  *  - tenta de novo sozinho algumas vezes nos minutos seguintes (cron da fila do
@@ -40,24 +40,31 @@ function chat_media_retry_ensure_table(): void
 }
 
 /**
- * Pede o arquivo à Evolution só pelo id da mensagem (a Evolution procura a
- * mensagem guardada nela). Se não der, procura a mensagem completa
- * (findMessages pelo id) e pede de novo com ela.
+ * Pede o arquivo à API do WhatsApp só pelo id da mensagem (o serviço procura a
+ * mensagem guardada nele). Se não der, procura a mensagem completa
+ * (findMessages pelo id) e pede de novo com ela. As chamadas passam pelo
+ * roteador (WhatsAppApi::request), que manda para a integração do número/grupo.
  *
  * @return array{url:string,mime:string}|null
  */
 function chat_media_retry_fetch(string $instance, string $externalId, string $remoteJid, bool $fromMe): ?array
 {
-    $base = rtrim((string)admin_setting_get('evolution.base_url', ''), '/');
-    $key = (string)admin_setting_get('evolution.api_key', '');
-    if ($base === '' || $key === '' || $instance === '' || $externalId === '') {
+    if ($instance === '' || $externalId === '') {
+        return null;
+    }
+    try {
+        $api = new WhatsAppApi((string)wa_api_base_url(), (string)wa_api_key(), $instance);
+    } catch (Throwable $e) {
+        error_log('[CHAT_MEDIA_RETRY] API ' . $instance . ': ' . $e->getMessage());
         return null;
     }
     $msgKey = ['id' => $externalId, 'remoteJid' => $remoteJid, 'fromMe' => $fromMe];
 
-    // 1) Só a chave: a Evolution busca a mensagem (com a chave de mídia) no banco dela
+    // 1) Só a chave: o serviço busca a mensagem (com a chave de mídia) no banco dele.
+    // Chamada direta: o getBase64FromMediaMessage() da classe manda um "message"
+    // vazio, que a Evolution entende como mensagem informada.
     try {
-        $res = http_json_request('POST', $base . '/chat/getBase64FromMediaMessage/' . rawurlencode($instance), ['apikey' => $key],
+        $res = $api->request('POST', '/chat/getBase64FromMediaMessage/' . rawurlencode($instance), [],
             ['message' => ['key' => $msgKey], 'convertToMp4' => false], 25);
         $saved = chat_media_retry_save_response($res);
         if ($saved !== null) {
@@ -69,11 +76,11 @@ function chat_media_retry_fetch(string $instance, string $externalId, string $re
 
     // 2) Mensagem completa pelo id e o download que o sistema já usa
     try {
-        $res = http_json_request('POST', $base . '/chat/findMessages/' . rawurlencode($instance), ['apikey' => $key],
-            ['where' => ['key' => ['id' => $externalId]]], 20);
-        foreach (chat_evolution_records($res['json'] ?? null) as $rec) {
+        $res = $api->request('POST', '/chat/findMessages/' . rawurlencode($instance), [],
+            ['where' => ['key' => ['id' => $externalId, 'remoteJid' => $remoteJid]]], 20);
+        foreach (chat_wa_records($res['json'] ?? null) as $rec) {
             if ((string)($rec['key']['id'] ?? '') === $externalId && is_array($rec['message'] ?? null) && $rec['message']) {
-                $media = chat_evolution_fetch_media($rec, $instance);
+                $media = chat_wa_fetch_media($rec, $instance);
                 if ($media !== null) {
                     return $media;
                 }
@@ -144,7 +151,7 @@ function chat_media_retry_one(int $messageId): array
     }
     $instance = trim((string)($m['instance_name'] ?? ''));
     if ($instance === '') {
-        $instance = trim((string)admin_setting_get('evolution.instance', ''));
+        $instance = trim((string)wa_default_instance());
     }
 
     $locked = chat_msg_lock('media_retry_' . $messageId, 1);
@@ -156,9 +163,9 @@ function chat_media_retry_one(int $messageId): array
         $media = chat_media_retry_fetch($instance, (string)$m['external_message_id'], (string)$m['remote_jid'], !empty($m['from_me']));
         db()->prepare('INSERT INTO chat_media_retry (message_id, attempts, last_try_at, last_error) VALUES (?, 1, ?, ?)
                        ON DUPLICATE KEY UPDATE attempts = LEAST(attempts + 1, 250), last_try_at = VALUES(last_try_at), last_error = VALUES(last_error)')
-            ->execute([$messageId, time(), $media === null ? 'a Evolution não entregou o arquivo' : null]);
+            ->execute([$messageId, time(), $media === null ? 'a API do WhatsApp não entregou o arquivo' : null]);
         if ($media === null) {
-            $out['error'] = 'A Evolution não entregou o arquivo desta mensagem (ele pode ter expirado no WhatsApp). Peça para o contato enviar de novo.';
+            $out['error'] = 'A API do WhatsApp não entregou o arquivo desta mensagem (ele pode ter expirado no WhatsApp). Peça para o contato enviar de novo.';
             return $out;
         }
         db()->prepare("UPDATE chat_messages SET media_url = ?, media_mime_type = COALESCE(NULLIF(media_mime_type, ''), ?) WHERE id = ? AND (media_url IS NULL OR media_url = '')")

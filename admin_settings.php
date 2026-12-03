@@ -16,7 +16,7 @@ foreach ($rows as $r) {
 }
 
 view_header('Configurações');
-// Esta tela consulta a Evolution para cada instância (pode levar vários segundos);
+// Esta tela consulta a API do WhatsApp para cada instância (pode levar vários segundos);
 // libera a sessão para não travar as outras abas do usuário enquanto carrega.
 session_release();
 
@@ -104,9 +104,9 @@ $fields = [
     'openai.model' => 'OpenAI - Model',
     'openai.extract_prompt' => 'OpenAI - Prompt extração (e-mail → demanda)',
 
-    'evolution.base_url' => 'Evolution - Base URL',
-    'evolution.api_key' => 'Evolution - API Key',
-    'evolution.instance' => 'Evolution - Instance',
+    'baileys.base_url' => 'WhatsApp (Baileys) - URL do serviço',
+    'baileys.api_key' => 'WhatsApp (Baileys) - API Key',
+    'baileys.instance' => 'WhatsApp (Baileys) - Instância padrão',
 ];
 
 $fieldsAdded = ['zapsign.base_url' => 'ZapSign - Base URL', 'zapsign.api_token' => 'ZapSign - API Token'];
@@ -181,6 +181,10 @@ $sections = [
         'keys' => ['_roles_manage_']
     ],
 
+    'Ambiente / Banco' => [
+        'icon' => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>',
+        'keys' => ['_db_environment_']
+    ],
     'Logs Técnicos' => [
         'icon' => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg>',
         'keys' => ['_logs_technical_']
@@ -541,6 +545,55 @@ foreach ($sections as $sectionTitle => $sectionData) {
         }
         
         echo '</div>';
+    } elseif ($sectionTitle === 'Ambiente / Banco') {
+        // Qual banco esta instalação usa (admin_db_environment_post.php grava storage/db_environment.json).
+        // Os campos usam form="dbEnvForm": o formulário fica fora do formulário principal.
+        $envCfg = require __DIR__ . '/config/config.php';
+        $envNow = (string)($envCfg['env'] ?? 'production');
+        $envSource = (string)($envCfg['env_source'] ?? 'automatico');
+        $envAuto = (string)($envCfg['env_auto'] ?? 'production');
+        $envLabels = ['beta' => 'BETA', 'production' => 'PRODUÇÃO', 'local' => 'LOCAL'];
+        $envColors = ['beta' => '#2563eb', 'production' => '#dc2626', 'local' => '#6b7280'];
+        $chosen = $envSource === 'escolhido' ? $envNow : 'auto';
+        $sourceText = [
+            'escolhido' => 'escolhido nesta tela',
+            'automatico' => 'detecção automática (pelo endereço ou pela branch do código)',
+            'variavel' => 'variável de ambiente APP_ENV do servidor',
+        ][$envSource] ?? $envSource;
+
+        echo '<div class="formSection">';
+        echo '<div class="formSectionTitle">Qual banco este sistema usa</div>';
+        echo '<div style="padding:14px;border:2px solid ' . $envColors[$envNow] . ';border-radius:10px;margin-bottom:16px;line-height:1.7;font-size:14px;overflow-wrap:anywhere;word-break:break-word">';
+        echo 'Agora: <strong style="color:' . $envColors[$envNow] . ';font-size:16px">' . h($envLabels[$envNow] ?? $envNow) . '</strong>'
+            . ' · banco <code>' . h((string)($envCfg['db']['name'] ?? '')) . '</code>'
+            . '<br><span style="color:hsl(var(--muted-foreground));font-size:13px">Definido por: ' . h($sourceText)
+            . ' · endereço desta tela: <code>' . h((string)($_SERVER['HTTP_HOST'] ?? '')) . '</code>'
+            . ' · a detecção automática daria: ' . h($envLabels[$envAuto] ?? $envAuto) . '</span>';
+        echo '</div>';
+
+        if ($envSource === 'variavel') {
+            echo '<div class="alertError" style="margin-bottom:12px">O banco está fixado pela variável de ambiente <code>APP_ENV</code> no servidor. Enquanto ela existir, a escolha abaixo não vale.</div>';
+        }
+        $dis = $envSource === 'variavel' ? ' disabled' : '';
+        $opts = [
+            'auto' => ['Automático', 'Como sempre foi: endereço com "beta" ou "plesk.page" usa BETA; senão, a branch do código (main = PRODUÇÃO). Hoje daria <strong>' . h($envLabels[$envAuto] ?? $envAuto) . '</strong>.'],
+            'beta' => ['BETA', 'Banco de testes (<code>multilife_beta</code>), em qualquer endereço desta instalação.'],
+            'production' => ['PRODUÇÃO', 'Banco real (<code>multilife</code>), em qualquer endereço desta instalação.'],
+        ];
+        echo '<div style="display:grid;gap:10px;max-width:760px">';
+        foreach ($opts as $val => [$title, $desc]) {
+            echo '<label style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid hsl(var(--border));border-radius:8px;cursor:pointer;font-weight:400">'
+                . '<input type="radio" form="dbEnvForm" name="db_environment" value="' . $val . '"' . ($chosen === $val ? ' checked' : '') . $dis
+                . ' style="width:18px;height:18px;margin-top:2px;flex:0 0 auto">'
+                . '<span><strong>' . h($title) . '</strong><span style="display:block;font-size:13px;color:hsl(var(--muted-foreground));line-height:1.5">' . $desc . '</span></span></label>';
+        }
+        echo '</div>';
+        echo '<div style="margin-top:12px;font-size:13px;line-height:1.6;color:hsl(var(--muted-foreground));max-width:760px">'
+            . 'Antes de trocar, o sistema testa se o banco escolhido abre. Depois da troca você é <strong>deslogado</strong> e entra de novo com um usuário desse banco. '
+            . 'O serviço WhatsApp passa a usar o mesmo banco sozinho, em até 1 minuto. '
+            . 'A escolha vale para <strong>todos os endereços que usam esta pasta do sistema neste servidor</strong>.</div>';
+        echo '<div style="margin-top:12px"><button class="btn btnPrimary" type="submit" form="dbEnvForm"' . $dis . '>Usar este banco</button></div>';
+        echo '</div>';
     } elseif ($sectionTitle === 'Logs Técnicos') {
         // Aba Logs Técnicos - Conteúdo completo
         echo '<div class="formSection">';
@@ -548,7 +601,7 @@ foreach ($sections as $sectionTitle => $sectionData) {
         
         echo '<div style="padding:16px;background:hsla(var(--primary)/.05);border:1px solid hsl(var(--primary));border-radius:8px;margin-bottom:16px">';
         echo '<div style="font-size:13px;color:hsl(var(--primary));line-height:1.6">';
-        echo 'Integrações (OpenAI/Evolution/ZapSign/SMTP/Webhooks). Tamanho da tabela, prazos de retenção e limpeza: <a href="/tech_logs_list.php" style="font-weight:700">Logs Técnicos › Tamanho e limpeza</a>.';
+        echo 'Integrações (OpenAI/API do WhatsApp/ZapSign/SMTP/Webhooks). Tamanho da tabela, prazos de retenção e limpeza: <a href="/tech_logs_list.php" style="font-weight:700">Logs Técnicos › Tamanho e limpeza</a>.';
         echo '</div>';
         echo '</div>';
         
@@ -694,19 +747,19 @@ foreach ($sections as $sectionTitle => $sectionData) {
             ],
             
             '💬 4. CHAT E WHATSAPP' => [
-                '🎯 O QUE É' => 'Sistema de comunicação integrado com WhatsApp via Evolution API para envio/recebimento de mensagens.',
+                '🎯 O QUE É' => 'Sistema de comunicação integrado com WhatsApp via API do WhatsApp para envio/recebimento de mensagens.',
                 
-                '📱 Enviar Mensagem Texto' => 'AÇÃO: Acessar Chat, selecionar conversa, digitar mensagem, clicar em Enviar. RESULTADO: POST para Evolution API /message/sendText, salva em chat_messages com from_me=1. TESTE: Envie mensagem e verifique se chegou no WhatsApp.',
+                '📱 Enviar Mensagem Texto' => 'AÇÃO: Acessar Chat, selecionar conversa, digitar mensagem, clicar em Enviar. RESULTADO: POST para API do WhatsApp /message/sendText, salva em chat_messages com from_me=1. TESTE: Envie mensagem e verifique se chegou no WhatsApp.',
                 
-                '📎 Enviar Mídia' => 'AÇÃO: Clicar em ícone de anexo, selecionar arquivo (imagem/áudio/vídeo/PDF), enviar. RESULTADO: Upload para servidor, POST para Evolution API /message/sendMedia, salva em chat_messages. TESTE: Envie imagem e verifique se chegou.',
+                '📎 Enviar Mídia' => 'AÇÃO: Clicar em ícone de anexo, selecionar arquivo (imagem/áudio/vídeo/PDF), enviar. RESULTADO: Upload para servidor, POST para API do WhatsApp /message/sendMedia, salva em chat_messages. TESTE: Envie imagem e verifique se chegou.',
                 
-                '📥 Receber Mensagens' => 'AÇÃO: Webhook configurado em Evolution API aponta para /chat_webhook.php. RESULTADO: Ao receber mensagem, Evolution envia POST para webhook, sistema salva em chat_messages com from_me=0. TESTE: Envie mensagem do WhatsApp e verifique se aparece no chat.',
+                '📥 Receber Mensagens' => 'AÇÃO: Webhook configurado em API do WhatsApp aponta para /chat_webhook.php. RESULTADO: Ao receber mensagem, API do WhatsApp envia POST para webhook, sistema salva em chat_messages com from_me=0. TESTE: Envie mensagem do WhatsApp e verifique se aparece no chat.',
                 
-                '👥 Criar Grupo WhatsApp' => 'AÇÃO: Acessar Configurações → Evolution → Gerenciar Grupos → Criar Grupo, preencher especialidade/UF/cidade. RESULTADO: POST para Evolution API /group/create, salva em whatsapp_groups. TESTE: Crie grupo e verifique se foi criado no WhatsApp.',
+                '👥 Criar Grupo WhatsApp' => 'AÇÃO: Acessar Configurações → API do WhatsApp → Gerenciar Grupos → Criar Grupo, preencher especialidade/UF/cidade. RESULTADO: POST para API do WhatsApp /group/create, salva em whatsapp_groups. TESTE: Crie grupo e verifique se foi criado no WhatsApp.',
                 
                 '🔗 Vincular Contato' => 'AÇÃO: No chat, clicar em "Vincular Contato", selecionar tipo (paciente/profissional) e ID. RESULTADO: UPDATE chat_messages SET contact_kind e contact_ref_id. TESTE: Vincule contato e verifique se nome aparece no chat.',
                 
-                '🔍 COMO VALIDAR' => 'Teste completo: 1) Configure Evolution API → 2) Conecte instância via QR Code → 3) Envie mensagem texto → 4) Envie mídia → 5) Responda do WhatsApp → 6) Verifique se apareceu no chat.'
+                '🔍 COMO VALIDAR' => 'Teste completo: 1) Configure API do WhatsApp → 2) Conecte instância via QR Code → 3) Envie mensagem texto → 4) Envie mídia → 5) Responda do WhatsApp → 6) Verifique se apareceu no chat.'
             ],
             
             '👨‍⚕️ 5. GESTÃO DE PROFISSIONAIS' => [
@@ -776,9 +829,9 @@ foreach ($sections as $sectionTitle => $sectionData) {
             ],
             
             '🔧 9. INTEGRAÇÕES' => [
-                '🎯 O QUE É' => 'Conexões com serviços externos: Evolution API (WhatsApp), OpenAI (IA), ZapSign (Assinatura Digital).',
+                '🎯 O QUE É' => 'Conexões com serviços externos: API do WhatsApp (WhatsApp), OpenAI (IA), ZapSign (Assinatura Digital).',
                 
-                '📱 Evolution API (WhatsApp)' => 'CONFIGURAR: Admin → Configurações → Evolution, preencher Base URL, API Key, Instance. TESTAR: Admin → Evolution → Console, enviar mensagem de teste. VALIDAR: Mensagem deve chegar no WhatsApp.',
+                '📱 API do WhatsApp (WhatsApp)' => 'CONFIGURAR: Admin → Configurações → API do WhatsApp, preencher Base URL, API Key, Instance. TESTAR: Admin → API do WhatsApp → Console, enviar mensagem de teste. VALIDAR: Mensagem deve chegar no WhatsApp.',
                 
                 '🤖 OpenAI (Inteligência Artificial)' => 'CONFIGURAR: Admin → Configurações → OpenAI, preencher API Key, Model, Prompt. TESTAR: Admin → OpenAI → Console, enviar texto para processar. VALIDAR: Deve retornar resposta da IA.',
                 
@@ -796,7 +849,7 @@ foreach ($sections as $sectionTitle => $sectionData) {
                 
                 '🧪 TESTE 3: Fluxo Completo de Profissional' => '1) Acesse link público de candidatura → 2) Preencha formulário → 3) Aprove no admin → 4) Verifique e-mail de boas-vindas → 5) Faça login como profissional → 6) Envie documentos → 7) Aprove documentos → 8) Verifique se profissional está ativo. RESULTADO ESPERADO: Profissional apto para receber demandas.',
                 
-                '🧪 TESTE 4: Fluxo Completo de Chat' => '1) Configure Evolution API → 2) Conecte via QR Code → 3) Envie mensagem texto → 4) Envie imagem → 5) Responda do WhatsApp → 6) Verifique se mensagens aparecem no chat → 7) Vincule contato. RESULTADO ESPERADO: Chat sincronizado.',
+                '🧪 TESTE 4: Fluxo Completo de Chat' => '1) Configure API do WhatsApp → 2) Conecte via QR Code → 3) Envie mensagem texto → 4) Envie imagem → 5) Responda do WhatsApp → 6) Verifique se mensagens aparecem no chat → 7) Vincule contato. RESULTADO ESPERADO: Chat sincronizado.',
                 
                 '🧪 TESTE 5: Fluxo Completo Financeiro' => '1) Aprove 3 atendimentos → 2) Verifique dashboard financeiro → 3) Acesse contas a receber → 4) Marque 1 como pago → 5) Acesse contas a pagar → 6) Marque 1 como pago → 7) Verifique se dashboard atualizou. RESULTADO ESPERADO: Valores corretos.',
                 
@@ -1124,9 +1177,9 @@ foreach ($sections as $sectionTitle => $sectionData) {
         echo '</div>';
     } elseif ($sectionTitle === 'WhatsApp Conexão') {
         // Aba unificada: Conexão + Credenciais WhatsApp (sub-abas internas)
-        $instanceNameWA = admin_setting_get('evolution.instance', '');
-        $baseUrlWA = admin_setting_get('evolution.base_url', '');
-        $apiKeyWA = admin_setting_get('evolution.api_key', '');
+        $instanceNameWA = wa_default_instance();
+        $baseUrlWA = wa_api_base_url();
+        $apiKeyWA = wa_api_key();
         $configOk = !empty($baseUrlWA) && !empty($apiKeyWA) && !empty($instanceNameWA);
         echo wa_watchdog_heal_js(); // botão "Reconectar (sem QR)" desta aba
         
@@ -1139,6 +1192,97 @@ foreach ($sections as $sectionTitle => $sectionData) {
         echo '.waSubPanel.waActive{display:block}';
         echo '</style>';
         
+        // ---- Integração em uso: Baileys / Evolution / API oficial (app/whatsapp_provider.php) ----
+        $waProv = wa_provider();
+        $waProvGroupsSet = strtolower(trim((string)($settings['whatsapp.provider_groups'] ?? '')));
+        $waProvGroupsSet = isset(WA_PROVIDERS[$waProvGroupsSet]) && $waProvGroupsSet !== $waProv ? $waProvGroupsSet : '';
+        $waProvGroups = $waProvGroupsSet !== '' ? $waProvGroupsSet : $waProv;
+        $waInUse = array_values(array_unique([$waProv, $waProvGroups]));
+        echo '<div class="formSection" id="waProviderBox">';
+        echo '<div class="formSectionTitle">Integração do WhatsApp</div>';
+        echo '<div style="font-size:13px;color:hsl(var(--muted-foreground));line-height:1.6;margin-bottom:12px">Escolha por onde o sistema envia e recebe as mensagens. '
+            . 'Dá para usar uma integração nas <strong>conversas</strong> e outra nos <strong>grupos</strong> (ex.: grupos pela API oficial e o chat pelo Baileys). '
+            . 'Os números de uma integração não passam para a outra: na API oficial eles são cadastrados na tela própria; no Baileys, na Evolution e no GOWA, conectados pelo QR Code (no GOWA, também por código de pareamento).</div>';
+        echo '<div style="font-weight:800;margin:4px 0 8px">Conversas <span style="font-weight:400;color:hsl(var(--muted-foreground));font-size:13px">(chat privado, avisos automáticos, captação direta)</span></div>';
+        echo '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">';
+        $provHelp = [
+            'baileys' => 'Serviço próprio desta hospedagem (pasta ml-baileys-service). Conecta pelo QR Code. Grupos sem limite.',
+            'evolution' => 'Evolution API v2 num servidor seu. Conecta pelo QR Code. Mesmo funcionamento do Baileys.',
+            'cloud' => 'API oficial da Meta (Cloud API). Sem QR Code. Regras da Meta: janela de 24 h, modelos aprovados e grupos de até 8 pessoas por convite.',
+            'gowa' => 'Servidor GOWA v9 (Go/Whatsmeow) próprio. Conecta pelo QR Code ou por código de pareamento. Mesmo funcionamento do Baileys (grupos sem limite).',
+        ];
+        foreach (WA_PROVIDERS as $pk => $plabel) {
+            $on = $pk === $waProv;
+            echo '<label style="display:flex !important;gap:10px;align-items:flex-start;padding:12px;border:2px solid ' . ($on ? 'hsl(var(--primary))' : 'hsl(var(--border))') . ';border-radius:12px;cursor:pointer;font-weight:700 !important">';
+            echo '<input type="radio" name="settings[whatsapp.provider]" value="' . h($pk) . '"' . ($on ? ' checked' : '') . ' style="margin-top:3px;flex:0 0 18px;width:18px;height:18px">';
+            echo '<span>' . h($plabel) . '<span class="helpText" style="display:block;font-weight:400">' . h($provHelp[$pk]) . '</span></span></label>';
+        }
+        echo '</div>';
+
+        // ---- Grupos: integração própria (vazio = a mesma das conversas) ----
+        echo '<div style="font-weight:800;margin:16px 0 8px">Grupos <span style="font-weight:400;color:hsl(var(--muted-foreground));font-size:13px">(captação em grupo, grupos do chat, convites)</span></div>';
+        echo '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">';
+        $gOpts = ['' => 'A mesma das conversas'] + WA_PROVIDERS;
+        foreach ($gOpts as $pk => $plabel) {
+            $on = $pk === $waProvGroupsSet;
+            echo '<label style="display:flex !important;gap:10px;align-items:flex-start;padding:12px;border:2px solid ' . ($on ? 'hsl(var(--primary))' : 'hsl(var(--border))') . ';border-radius:12px;cursor:pointer;font-weight:700 !important">';
+            echo '<input type="radio" name="settings[whatsapp.provider_groups]" value="' . h($pk) . '"' . ($on ? ' checked' : '') . ' style="margin-top:3px;flex:0 0 18px;width:18px;height:18px">';
+            echo '<span>' . h($plabel) . '<span class="helpText" style="display:block;font-weight:400">'
+                . h($pk === '' ? 'Grupos pela mesma integração escolhida acima.' : ($pk === 'cloud'
+                    ? 'Grupos de até 8 pessoas por convite; o sistema junta vários grupos da Meta num só (Configurações → API oficial → Grupos e convites).'
+                    : 'Grupos sem limite de participantes, com números conectados por QR Code.'))
+                . '</span></span></label>';
+        }
+        echo '</div>';
+        if ($waProvGroupsSet !== '') {
+            $gInsts = wa_instances_of_provider($waProvGroups);
+            $gCur = trim((string)($settings['whatsapp.groups_instance'] ?? ''));
+            echo '<label style="margin-top:12px">Número que cuida dos grupos<select name="settings[whatsapp.groups_instance]">';
+            echo '<option value="">Automático (o padrão, se for dessa integração; senão o primeiro)</option>';
+            foreach ($gInsts as $gi) {
+                echo '<option value="' . h($gi) . '"' . ($gi === $gCur ? ' selected' : '') . '>' . h($gi) . '</option>';
+            }
+            echo '</select><span class="helpText">' . ($gInsts
+                    ? 'Cria os grupos, envia a captação e os convites. Os outros números continuam nas conversas.'
+                    : '⚠️ Nenhum número de ' . h(wa_provider_label($waProvGroups)) . ' cadastrado ainda: ' . ($waProvGroups === 'cloud'
+                        ? 'cadastre em Configurações → API oficial.' : ($waProvGroups === 'gowa' ? 'conecte em Configurações → GOWA.'
+                        : 'conecte um número pela aba Instâncias.'))) . '</span></label>';
+            if ($waProvGroups !== 'cloud' && $waProv !== 'cloud') {
+                echo '<div style="margin-top:10px;padding:10px;border-radius:8px;font-size:13px;line-height:1.5;background:#eff6ff;color:#1e3a8a;border:1px solid #bfdbfe">'
+                    . 'Para conectar um número de ' . h(wa_provider_label($waProvGroups)) . ' para os grupos: aba <strong>Instâncias</strong> → "Conectar WhatsApp de um usuário" → escolha a integração'
+                    . ($waProvGroups === 'gowa' ? ' (ou use Configurações → GOWA)' : '') . '.</div>';
+            }
+        }
+        if (in_array('evolution', $waInUse, true)) {
+            $evoUrl = (string)($settings['evolution.base_url'] ?? '');
+            $evoHasKey = trim((string)($settings['evolution.api_key'] ?? '')) !== '';
+            echo '<div style="display:grid;gap:12px;margin-top:14px">';
+            echo '<label>Endereço da Evolution API<input name="settings[evolution.base_url]" value="' . h($evoUrl) . '" placeholder="https://evolution.seu-servidor.com.br"><span class="helpText">Endereço completo do servidor da Evolution API v2 (sem barra no final).</span></label>';
+            echo '<label>API Key global da Evolution<input type="password" name="settings[evolution.api_key]" value="" autocomplete="off" placeholder="' . ($evoHasKey ? '•••••••• (guardada — deixe vazio para manter)' : 'AUTHENTICATION_API_KEY do servidor') . '"></label>';
+            $evoH = wa_service_health(null, 5);
+            echo '<div style="padding:10px;border-radius:8px;font-size:13px;' . ($evoH['ok'] ? 'background:#f0fdf4;color:#166534;border:1px solid #bbf7d0' : 'background:#fef2f2;color:#991b1b;border:1px solid #fecaca') . '">'
+                . ($evoH['ok'] ? '✅ Evolution API respondeu' . (!empty($evoH['data']['version']) ? ' (versão ' . h((string)$evoH['data']['version']) . ')' : '') : '⚠️ Evolution API sem resposta: ' . h((string)$evoH['error'])) . '</div>';
+            echo '</div>';
+        }
+        if (in_array('cloud', $waInUse, true)) {
+            $cloudH = wa_cloud_configured() ? wa_cloud_health(6) : ['ok' => false, 'error' => 'credenciais não preenchidas'];
+            echo '<div style="margin-top:14px;padding:12px;border-radius:10px;font-size:14px;line-height:1.6;' . ($cloudH['ok'] ? 'background:#f0fdf4;color:#166534;border:1px solid #bbf7d0' : 'background:#fffbeb;color:#854d0e;border:1px solid #fde68a') . '">'
+                . ($cloudH['ok'] ? '✅ API oficial conectada à conta ' . h((string)($cloudH['data']['name'] ?? '')) . ' · ' . count(wa_cloud_instances()) . ' número(s) no sistema.' : '⚠️ API oficial: ' . h((string)$cloudH['error']) . '.')
+                . ' <a class="btn btnPrimary" style="margin-left:6px" href="/admin_whatsapp_cloud.php">Abrir a configuração da API oficial</a></div>';
+        }
+        if (in_array('gowa', $waInUse, true)) {
+            $gowaH = wa_gowa_configured() ? wa_gowa_health(6) : ['ok' => false, 'error' => 'servidor, usuário e senha não preenchidos'];
+            echo '<div style="margin-top:14px;padding:12px;border-radius:10px;font-size:14px;line-height:1.6;' . ($gowaH['ok'] ? 'background:#f0fdf4;color:#166534;border:1px solid #bbf7d0' : 'background:#fffbeb;color:#854d0e;border:1px solid #fde68a') . '">'
+                . ($gowaH['ok'] ? '✅ GOWA respondeu em ' . h(wa_gowa_base_url()) . ' · ' . (int)($gowaH['data']['devices'] ?? 0) . ' aparelho(s) nele.' : '⚠️ GOWA: ' . h((string)$gowaH['error']) . '.')
+                . ' <a class="btn btnPrimary" style="margin-left:6px" href="/admin_whatsapp_gowa.php">Abrir a configuração do GOWA</a></div>';
+            echo '<div style="margin-top:10px;font-size:13px"><a href="/admin_whatsapp_cloud.php">Configurar a API oficial do WhatsApp (Meta) →</a></div>';
+        } else {
+            echo '<div style="margin-top:10px;font-size:13px;display:flex;gap:16px;flex-wrap:wrap"><a href="/admin_whatsapp_cloud.php">Configurar a API oficial do WhatsApp (Meta) →</a>'
+                . '<a href="/admin_whatsapp_gowa.php">Configurar o GOWA v9 →</a></div>';
+        }
+        echo '<div style="display:flex;justify-content:flex-end;margin-top:12px"><button class="btn btnPrimary" type="submit">Salvar integração</button></div>';
+        echo '</div>';
+
         echo '<div class="waSubTabs">';
         echo '<button type="button" class="waSubTab waActive" data-watab="waConn">📡 Conexão</button>';
         echo '<button type="button" class="waSubTab" data-watab="waCred">🔑 Credenciais</button>';
@@ -1150,7 +1294,30 @@ foreach ($sections as $sectionTitle => $sectionData) {
         echo '<div class="formSection">';
         echo '<div class="formSectionTitle">Status da Conexão WhatsApp</div>';
         
-        if (!$configOk) {
+        if ($waProv === 'cloud') {
+            // API oficial: sem QR Code; situação de cada número na Meta
+            $cloudRows = wa_cloud_instances();
+            if (!$cloudRows) {
+                echo '<div style="padding:30px;text-align:center;color:hsl(var(--muted-foreground))"><div style="font-size:40px">📱</div>'
+                    . '<div style="font-weight:700;margin:8px 0">Nenhum número da API oficial cadastrado</div>'
+                    . '<a class="btn btnPrimary" href="/admin_whatsapp_cloud.php">Cadastrar número da Meta</a></div>';
+            } else {
+                echo '<div style="display:grid;gap:10px">';
+                foreach ($cloudRows as $cr) {
+                    $st = wa_cloud_gateway('GET', '/instance/connectionState/' . rawurlencode((string)$cr['instance_name']), [], null, 8);
+                    $open = (string)($st['json']['instance']['state'] ?? '') === 'open';
+                    $cinfo = is_array($st['json']['cloud'] ?? null) ? $st['json']['cloud'] : [];
+                    echo '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px;border:1px solid hsl(var(--border));border-radius:12px">';
+                    echo '<div style="font-size:26px">' . ($open ? '✅' : '⚠️') . '</div>';
+                    echo '<div style="flex:1;min-width:200px"><div style="font-weight:800">' . h((string)$cr['instance_name']) . ((string)$cr['instance_name'] === $instanceNameWA ? ' <span style="font-weight:400;color:hsl(var(--muted-foreground))">(padrão)</span>' : '') . '</div>'
+                        . '<div style="font-size:13px;color:hsl(var(--muted-foreground))">' . h((string)($cr['cloud_display_phone'] ?? '')) . ' · ' . h((string)($cr['cloud_verified_name'] ?? '')) . '</div></div>';
+                    echo '<div style="font-size:13px">' . ($open ? 'Ativo na Meta' : 'Com problema: ' . h((string)($st['json']['error_message'] ?? ($cinfo['status'] ?? '')))) . (!empty($cinfo['quality']) ? ' · qualidade ' . h((string)$cinfo['quality']) : '') . '</div>';
+                    echo '</div>';
+                }
+                echo '</div>';
+                echo '<div style="margin-top:12px"><a class="btn" href="/admin_whatsapp_cloud.php">Números, modelos e webhook da API oficial</a></div>';
+            }
+        } elseif (!$configOk) {
             echo '<div style="padding:40px;text-align:center;color:hsl(var(--muted-foreground))">';
             echo '<div style="font-size:48px;margin-bottom:12px">⚙️</div>';
             echo '<div style="font-size:16px;font-weight:600;margin-bottom:8px">Credenciais não configuradas</div>';
@@ -1227,7 +1394,7 @@ function waProvision(){
   if(waProvisioning) return;
   waProvisioning = true;
   document.getElementById("wa-status-area").innerHTML = htmlProvisioning;
-  fetch("/evolution_proxy.php?action=provision&instance=" + encodeURIComponent(waInstance))
+  fetch("/whatsapp_proxy.php?action=provision&instance=" + encodeURIComponent(waInstance))
   .then(function(r){ return r.json(); })
   .then(function(data){
     waProvisioning = false;
@@ -1244,7 +1411,7 @@ function waProvision(){
 }
 
 function waCheckStatus(){
-  fetch("/evolution_proxy.php?action=status&instance=" + encodeURIComponent(waInstance))
+  fetch("/whatsapp_proxy.php?action=status&instance=" + encodeURIComponent(waInstance))
   .then(function(r){ return r.json(); })
   .then(function(data){
     if(data.error === "instance_not_found" || data.code === 404){
@@ -1282,7 +1449,7 @@ window.waConnect = function(){
   document.getElementById("wa-qr-area").style.display = "block";
   document.getElementById("wa-qr-container").innerHTML = '<div style="color:#666;padding:40px">Gerando QR Code...</div>';
   document.getElementById("wa-qr-message").textContent = "";
-  fetch("/evolution_proxy.php?action=connect&instance=" + encodeURIComponent(waInstance))
+  fetch("/whatsapp_proxy.php?action=connect&instance=" + encodeURIComponent(waInstance))
   .then(function(r){ return r.json(); })
   .then(function(data){
     var container = document.getElementById("wa-qr-container");
@@ -1300,7 +1467,7 @@ window.waConnect = function(){
       container.innerHTML = '<img src="' + qrImg + '" alt="QR Code" style="max-width:300px;width:100%">';
       document.getElementById("wa-qr-message").innerHTML = '<span style="color:#0ea5e9;font-weight:600">Escaneie o QR Code com seu WhatsApp</span>';
       waCheckInterval = setInterval(function(){
-        fetch("/evolution_proxy.php?action=status&instance=" + encodeURIComponent(waInstance))
+        fetch("/whatsapp_proxy.php?action=status&instance=" + encodeURIComponent(waInstance))
         .then(function(r){ return r.json(); })
         .then(function(d){
           if(d.duplicate && d.duplicate.message){ waShowDuplicate(d.duplicate.message); return; }
@@ -1324,7 +1491,7 @@ window.waConnect = function(){
 
 window.waDisconnect = function(){
   if(!confirm("Deseja realmente desconectar o WhatsApp?")) return;
-  fetch("/evolution_proxy.php?action=logout&instance=" + encodeURIComponent(waInstance))
+  fetch("/whatsapp_proxy.php?action=logout&instance=" + encodeURIComponent(waInstance))
   .then(function(r){ return r.json(); })
   .then(function(data){
     waShowDisconnected();
@@ -1346,69 +1513,139 @@ WAJS;
         // --- Sub-aba: Credenciais ---
         echo '<div class="waSubPanel" id="waCred">';
         echo '<div class="formSection">';
-        echo '<div class="formSectionTitle">Credenciais Evolution API</div>';
-        
-        echo '<div style="padding:12px;background:hsla(var(--primary)/.05);border:1px solid hsl(var(--primary));border-radius:8px;margin-bottom:16px">';
-        echo '<div style="font-size:13px;color:hsl(var(--primary));line-height:1.6">';
-        echo '<strong>ℹ️ Formato das Credenciais:</strong><br>';
-        echo '• <strong>Base URL:</strong> http://IP:PORTA (ex: http://177.104.185.7:8082)<br>';
-        echo '• <strong>Token (API Key):</strong> Chave de acesso da Evolution API<br>';
-        echo '• <strong>Instância:</strong> Nome da instância conectada ao WhatsApp';
+        echo '<div class="formSectionTitle">' . ($waProv === 'baileys' ? 'Credenciais do serviço WhatsApp (Baileys)' : 'Configurações gerais do WhatsApp') . '</div>';
+        if ($waProv !== 'baileys') {
+            echo '<div style="padding:12px;background:hsla(var(--primary)/.05);border:1px solid hsl(var(--border));border-radius:8px;margin-bottom:16px;font-size:13px;line-height:1.6;color:hsl(var(--muted-foreground))">'
+                . ($waProv === 'cloud' ? 'Token, conta e números da API oficial ficam em <a href="/admin_whatsapp_cloud.php">Configurações → API oficial</a>.'
+                    : ($waProv === 'gowa' ? 'Endereço, usuário, senha e webhook do GOWA ficam em <a href="/admin_whatsapp_gowa.php">Configurações → GOWA</a>.'
+                    : 'Endereço e chave da Evolution API ficam no quadro "Integração do WhatsApp", acima.'))
+                . ' Abaixo, só o que vale para qualquer integração.</div>';
+        }
+        if ($waProv === 'baileys'):
+        // Situação do serviço (também grava a configuração dele e descobre a URL)
+        wa_service_runtime_sync(true);
+        $svcHealth = wa_service_keepalive() ?? wa_service_health(null, 4);
+        $svcData = is_array($svcHealth['data'] ?? null) ? $svcHealth['data'] : [];
+        $svcReady = $svcHealth['ok'] && !empty($svcData['ready']);
+        $svcBox = $svcReady ? ['#f0fdf4', '#bbf7d0', '#166534', '✅ Serviço WhatsApp no ar']
+            : ($svcHealth['ok'] ? ['#fffbeb', '#fde68a', '#854d0e', '⏳ Serviço WhatsApp iniciando']
+            : ['#fef2f2', '#fecaca', '#991b1b', '⚠️ Serviço WhatsApp sem resposta']);
+        echo '<div style="padding:12px;background:' . $svcBox[0] . ';border:1px solid ' . $svcBox[1] . ';border-radius:8px;margin-bottom:16px;font-size:13px;line-height:1.6;color:' . $svcBox[2] . '">';
+        echo '<strong>' . h($svcBox[3]) . '</strong> — ' . h($svcHealth['url'] !== '' ? $svcHealth['url'] : 'endereço desconhecido');
+        if ($svcHealth['ok']) {
+            echo '<br>Situação: ' . h((string)($svcData['phase'] ?? '')) . ' · números: ' . h((string)($svcData['instances'] ?? '-'))
+                . ' · ligado há ' . h(wa_watchdog_ago((int)($svcData['uptimeSec'] ?? 0)));
+            if (!empty($svcData['error'])) {
+                echo '<br>Último erro: ' . h((string)$svcData['error']);
+            }
+        } else {
+            echo '<br>' . h($svcHealth['error']) . '. Confira o guia <strong>CONFIGURAR_WHATSAPP_NA_HOSPEDAGEM.md</strong> (subdomínio "whatsapp" e app Node.js no painel da hospedagem).';
+        }
         echo '</div>';
-        echo '</div>';
-        
+        endif; // baileys
+
         echo '<div style="display:grid;gap:12px">';
         
-        $baseUrlVal = $settings['evolution.base_url'] ?? '';
-        $apiKeyVal = $settings['evolution.api_key'] ?? '';
-        $instanceVal = $settings['evolution.instance'] ?? '';
+        if ($waProv === 'baileys'):
+        $baseUrlVal = $settings['baileys.base_url'] ?? '';
+        $apiKeyVal = $settings['baileys.api_key'] ?? '';
+        $instanceVal = $settings['baileys.instance'] ?? '';
+        $autoUrl = rtrim((string)($settings['baileys.detected_url'] ?? ''), '/') ?: (wa_service_candidate_urls()[0] ?? '');
         
-        echo '<label>Base URL<input name="settings[evolution.base_url]" value="' . h($baseUrlVal) . '" placeholder="http://177.104.185.7:8082"><span class="helpText">URL base da Evolution API (sem barra no final)</span></label>';
+        echo '<label>Endereço do serviço<input name="settings[baileys.base_url]" value="' . h($baseUrlVal) . '" placeholder="' . h($autoUrl !== '' ? 'Automático: ' . $autoUrl : 'https://whatsapp.seu-dominio.com.br') . '">'
+            . '<span class="helpText">Endereço completo do subdomínio/domínio onde o Node.js do WhatsApp foi ativado no painel (ex.: <code>https://whatsapp.meusite.com.br</code>). '
+            . 'Vazio = tenta sozinho <code>whatsapp.</code> + endereço do sistema. Domínio temporário do Plesk ou outro nome: preencha aqui. Trocou de domínio: é só mudar este campo.</span></label>';
+
+        $whVal = (string)($settings['baileys.webhook_url'] ?? '');
+        $whAuto = (function_exists('whatsapp_webhook_public_url') && $whVal === '') ? whatsapp_webhook_public_url() : '';
+        echo '<label>Endereço que recebe as mensagens (webhook)<input name="settings[baileys.webhook_url]" value="' . h($whVal) . '" placeholder="' . h($whAuto !== '' ? 'Automático: ' . $whAuto : 'https://seu-sistema/chat_webhook.php') . '">'
+            . '<span class="helpText">Para onde o serviço manda as mensagens recebidas. Vazio = endereço do sistema (Configurações → Operacional → "App - Base URL pública") + <code>/chat_webhook.php</code>. '
+            . 'Depois de trocar, use "Aplicar padrão em todos" em Webhook Debug para os números já conectados.</span></label>';
         
         $hasApiKey = !empty($apiKeyVal);
         echo '<label>Token (API Key)';
         echo '<div style="position:relative">';
-        echo '<input type="password" id="field_evo_apikey" name="settings[evolution.api_key]" value="' . h($apiKeyVal) . '" placeholder="' . ($hasApiKey ? str_repeat('•', 32) : 'Cole o token da Evolution API aqui') . '" style="padding-right:80px">';
+        echo '<input type="password" id="field_wa_apikey" name="settings[baileys.api_key]" value="' . h($apiKeyVal) . '" placeholder="' . ($hasApiKey ? str_repeat('•', 32) : 'Cole aqui a API_KEY do serviço WhatsApp') . '" style="padding-right:80px">';
         if ($hasApiKey) {
-            echo '<button type="button" onclick="togglePassword(\'field_evo_apikey\')" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:hsl(var(--primary));color:white;border:none;padding:4px 10px;border-radius:4px;font-size:12px;cursor:pointer">Revelar</button>';
+            echo '<button type="button" onclick="togglePassword(\'field_wa_apikey\')" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:hsl(var(--primary));color:white;border:none;padding:4px 10px;border-radius:4px;font-size:12px;cursor:pointer">Revelar</button>';
         }
         echo '</div>';
-        echo '<span class="helpText">Deixe vazio para manter o valor atual.</span>';
+        echo '<span class="helpText">' . (wa_service_embedded() ? 'Gerada automaticamente e entregue ao serviço sozinha. Só troque se o serviço estiver em outro servidor.' : 'Valor de API_KEY do serviço.') . ' Deixe vazio para manter o valor atual.</span>';
         echo '</label>';
+        endif; // baileys
         
-        echo '<label>Nome da Instância<input name="settings[evolution.instance]" value="' . h($instanceVal) . '" placeholder="multilife"><span class="helpText">Nome da instância WhatsApp configurada na Evolution API</span></label>';
+        $instanceShown = (string)($settings['baileys.instance'] ?? '') !== '' ? (string)$settings['baileys.instance'] : wa_default_instance();
+        echo '<label>Nome da Instância<input name="settings[baileys.instance]" value="' . h($instanceShown) . '" placeholder="multilife"><span class="helpText">Nome da instância (WhatsApp) usada nas mensagens automáticas</span></label>';
+
+        if ($waProv === 'baileys'):
+        $retVal = (string)($settings['baileys.message_retention_days'] ?? '0');
+        echo '<label>Guardar o histórico das mensagens no serviço por (dias)'
+            . '<input type="number" min="0" step="1" name="settings[baileys.message_retention_days]" value="' . h($retVal !== '' ? $retVal : '0') . '" style="max-width:160px">'
+            . '<span class="helpText"><strong>0 = guardar para sempre</strong> (padrão: nenhuma mensagem é apagada). Com um número de dias, o serviço apaga as mensagens mais antigas que isso. '
+            . 'As conversas do chat do sistema não são afetadas; isto vale para a cópia que o serviço usa para baixar mídia antiga e para o botão Sincronizar.</span></label>';
+
+        // Mídia grande vai por link (a hospedagem recusa pedidos grandes: HTTP 413)
+        $inlineKb = (string)($settings['baileys.inline_media_max_kb'] ?? '600');
+        echo '<label>Arquivos acima deste tamanho vão por link ao serviço (KB)'
+            . '<input type="number" min="0" step="50" name="settings[baileys.inline_media_max_kb]" value="' . h($inlineKb !== '' ? $inlineKb : '600') . '" style="max-width:160px">'
+            . '<span class="helpText">Padrão: 600. A hospedagem recusa pedidos com mais de ~1 MB (erro 413). Acima deste tamanho, o arquivo fica por instantes em uploads/wa_outbox e o serviço baixa pelo link. 0 = sempre mandar junto.</span></label>';
+        endif; // baileys
+
+        // Log detalhado (/admin_whatsapp_eventos.php)
+        $evRetVal = (string)($settings['baileys.event_log_retention_days'] ?? '90');
+        echo '<label>Guardar o log de eventos do WhatsApp por (dias)'
+            . '<input type="number" min="0" step="1" name="settings[baileys.event_log_retention_days]" value="' . h($evRetVal !== '' ? $evRetVal : '90') . '" style="max-width:160px">'
+            . '<span class="helpText">Padrão: 90 dias. <strong>0 = guardar para sempre</strong>. É o log da tela <a href="/admin_whatsapp_eventos.php">Eventos do WhatsApp</a> (não apaga mensagens).</span></label>';
+        $evDebug = (string)($settings['baileys.event_log_debug'] ?? '1') !== '0';
+        echo '<input type="hidden" name="settings[baileys.event_log_debug]" value="0">';
+        echo '<label style="display:flex;align-items:flex-start;gap:8px;font-weight:600"><input type="checkbox" name="settings[baileys.event_log_debug]" value="1"' . ($evDebug ? ' checked' : '') . ' style="width:18px;height:18px;margin-top:2px">'
+            . '<span>Gravar também os eventos de detalhe no log<span class="helpText" style="display:block;font-weight:400">Cada entrega ao sistema, confirmação de envio, mensagem gravada no chat, mídia baixada. Deixa a viagem de cada mensagem completa; desligue só se o banco crescer demais.</span></span></label>';
         
-        echo '</div>';
         echo '</div>';
 
-        // Monitor de conexão real (watchdog da Evolution) — app/whatsapp_watchdog.php
-        $wdUrlVal = (string)($settings['evolution.watchdog_url'] ?? '');
-        $wdHasToken = trim((string)($settings['evolution.watchdog_token'] ?? '')) !== '' || (getenv('EVO_WATCHDOG_TOKEN') ?: '') !== '';
-        $wdAutoHeal = (string)($settings['evolution.watchdog_auto_heal'] ?? '1') !== '0';
+        // Serviço em outra assinatura/servidor: variáveis para o painel Node.js
+        if ($waProv === 'baileys'):
+        $envCfg = require dirname(__FILE__) . '/config/config.php';
+        $envDb = is_array($envCfg['db'] ?? null) ? $envCfg['db'] : [];
+        echo '<details style="margin-top:14px"><summary style="cursor:pointer;font-weight:700;font-size:13px">O Node.js está em outra assinatura ou servidor? Variáveis para o painel</summary>';
+        echo '<div style="margin-top:8px;font-size:13px;line-height:1.6;color:hsl(var(--muted-foreground))">Só para quando a "Raiz do aplicativo" do Node.js não é a pasta <code>ml-baileys-service</code> deste sistema. '
+            . 'No painel, em Node.js → <strong>Variáveis de ambiente personalizadas</strong>, crie estas (a chave, os endereços e o prazo do histórico o serviço lê sozinho deste banco):</div>';
+        echo '<pre style="margin-top:8px;background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;font-size:12px;white-space:pre-wrap">'
+            . h('DB_HOST=' . (($envDb['host'] ?? 'localhost') === 'localhost' ? '127.0.0.1' : (string)$envDb['host']) . "\n"
+            . 'DB_PORT=' . (int)($envDb['port'] ?? 3306) . "\n"
+            . 'DB_NAME=' . (string)($envDb['name'] ?? '') . "\n"
+            . 'DB_USER=' . (string)($envDb['user'] ?? '') . "\n"
+            . 'DB_PASSWORD=(a mesma senha do banco deste sistema)')
+            . '</pre>';
+        echo '</details>';
+        endif; // baileys
+        echo '</div>';
+
+        // Monitor de conexão real (dentro do serviço WhatsApp) — app/whatsapp_watchdog.php
+        if ($waProv === 'baileys'):
+        $wdAutoHeal = wa_setting('watchdog_auto_heal', '1') !== '0';
         echo '<div class="formSection">';
-        echo '<div class="formSectionTitle">Monitor de conexão (watchdog)</div>';
+        echo '<div class="formSectionTitle">Monitor de conexão</div>';
         echo '<div style="padding:12px;background:hsla(var(--primary)/.05);border:1px solid hsl(var(--border));border-radius:8px;margin-bottom:16px;font-size:13px;line-height:1.6;color:hsl(var(--muted-foreground))">';
-        echo 'A Evolution pode mostrar "conectado" com a conexão quebrada (as mensagens somem). O watchdog observa os eventos reais de cada número: ';
-        echo 'sem eventos há mais de 30 min, o sistema mostra <strong>Suspeita de queda</strong>, tenta 1 reconexão automática (sem QR Code) e, se não resolver em 5 min, avisa os administradores e os usuários do número.';
+        echo 'Uma conexão pode aparecer como "conectada" e mesmo assim parar de receber mensagens. O serviço WhatsApp observa os eventos reais de cada número: ';
+        echo 'sem eventos há mais de 30 min, o sistema mostra <strong>Suspeita de queda</strong>, tenta 1 reconexão automática (sem QR Code) e, se não resolver em 5 min, avisa os administradores e os usuários do número. ';
+        echo 'O monitor usa a mesma URL e API Key acima; não há outra configuração. ';
+        echo '<a href="/admin_whatsapp_monitor.php">Ver o histórico de 72 h de cada número</a> · <a href="/admin_whatsapp_eventos.php"><strong>Eventos do WhatsApp</strong> (log detalhado de tudo o que acontece)</a>.';
         echo '</div>';
         echo '<div style="display:grid;gap:12px">';
-        echo '<label>URL do watchdog<input name="settings[evolution.watchdog_url]" value="' . h($wdUrlVal) . '" placeholder="' . h(WA_WATCHDOG_DEFAULT_URL) . '"><span class="helpText">Vazio = ' . h(WA_WATCHDOG_DEFAULT_URL) . '</span></label>';
-        echo '<label>Token do watchdog (x-token)';
-        echo '<input type="password" name="settings[evolution.watchdog_token]" value="" autocomplete="new-password" placeholder="' . ($wdHasToken ? h(str_repeat('•', 24)) . ' (configurado)' : 'Cole aqui o token passado pela infraestrutura') . '">';
-        echo '<span class="helpText">' . ($wdHasToken ? 'Token já configurado. Deixe vazio para manter.' : 'Sem token o monitor fica desligado e o sistema segue como antes.') . ' O token fica só no servidor.</span>';
-        echo '</label>';
-        echo '<input type="hidden" name="settings[evolution.watchdog_auto_heal]" value="0">';
-        echo '<label style="display:flex;align-items:center;gap:8px;font-weight:600"><input type="checkbox" name="settings[evolution.watchdog_auto_heal]" value="1"' . ($wdAutoHeal ? ' checked' : '') . ' style="width:18px;height:18px"> Reconectar sozinho quando houver suspeita de queda (1 vez a cada 3 h por número)</label>';
-        if ($wdHasToken) {
+        echo '<input type="hidden" name="settings[baileys.watchdog_auto_heal]" value="0">';
+        echo '<label style="display:flex;align-items:center;gap:8px;font-weight:600"><input type="checkbox" name="settings[baileys.watchdog_auto_heal]" value="1"' . ($wdAutoHeal ? ' checked' : '') . ' style="width:18px;height:18px"> Reconectar sozinho quando houver suspeita de queda (1 vez a cada 3 h por número)</label>';
+        if (wa_watchdog_enabled()) {
             $wdGlobal = wa_monitor_row(WA_WATCHDOG_GLOBAL_ROW);
             $wdChecked = $wdGlobal && $wdGlobal['checked_at'] ? (string)$wdGlobal['checked_at'] : '';
             $wdDown = $wdGlobal && (string)$wdGlobal['verdict'] === 'down';
             echo '<div style="font-size:12px;color:' . ($wdDown ? '#b91c1c' : 'hsl(var(--muted-foreground))') . '">';
-            echo $wdDown ? '⚠️ Watchdog sem resposta desde ' . h(date('d/m H:i', strtotime((string)$wdGlobal['verdict_since']))) . '.' : 'Última leitura do watchdog: ' . ($wdChecked !== '' ? h(date('d/m H:i:s', strtotime($wdChecked))) : 'ainda não lido') . '.';
+            echo $wdDown ? '⚠️ Serviço WhatsApp sem resposta desde ' . h(date('d/m H:i', strtotime((string)$wdGlobal['verdict_since']))) . '.' : 'Última leitura do monitor: ' . ($wdChecked !== '' ? h(date('d/m H:i:s', strtotime($wdChecked))) : 'ainda não lido') . '.';
             echo '</div>';
         }
         echo '</div>';
         echo '</div>';
+        endif; // baileys (monitor)
         
         // Botão salvar
         echo '<div style="display:flex;justify-content:flex-end;margin-top:20px">';
@@ -1449,6 +1686,13 @@ WAJS;
         $availableUsers = $usersStmt->fetchAll();
         
         // --- Formulário: Criar nova instância para usuário ---
+        $waQrProviders = wa_qr_providers_in_use();
+        if (wa_connect_provider() === 'cloud') {
+            echo '<div style="border:1px solid hsl(var(--border));border-radius:8px;padding:16px;margin-bottom:20px;font-size:13px;line-height:1.6">'
+                . '<strong>API oficial:</strong> os números são cadastrados em <a href="/admin_whatsapp_cloud.php">Configurações → API oficial</a> (sem QR Code). '
+                . 'Aqui você vincula cada número aos usuários e define o apelido.</div>';
+            echo '<div id="waInstQrArea" style="display:none"><div id="waInstQrContainer"></div><div id="waInstQrMsg"></div></div>';
+        } else {
         echo '<div style="border:1px solid hsl(var(--border));border-radius:8px;padding:16px;margin-bottom:20px">';
         echo '<div style="font-weight:700;margin-bottom:12px;font-size:14px">Conectar WhatsApp de um usuário</div>';
         echo '<form id="waInstCreateForm" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:end">';
@@ -1461,6 +1705,18 @@ WAJS;
         }
         echo '</select>';
         echo '</div>';
+        if (count($waQrProviders) > 1) {
+            // Conversas e grupos em integrações com QR Code diferentes: escolhe onde o número nasce
+            echo '<div>';
+            echo '<label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px">Integração deste número</label>';
+            echo '<select id="waInstProvider" style="width:100%;padding:8px;font-size:13px;border:1px solid hsl(var(--border));border-radius:6px">';
+            foreach ($waQrProviders as $qp) {
+                $role = $qp === $waProv ? 'conversas' : 'grupos';
+                echo '<option value="' . h($qp) . '">' . h(wa_provider_label($qp)) . ' (' . $role . ')</option>';
+            }
+            echo '</select>';
+            echo '</div>';
+        }
         echo '<div>';
         echo '<button type="button" class="btn btnPrimary" onclick="waInstCreate()" style="width:100%">Criar e Conectar</button>';
         echo '</div>';
@@ -1470,6 +1726,7 @@ WAJS;
         echo '<div id="waInstQrMsg" style="margin-top:12px;font-size:13px;color:hsl(var(--muted-foreground))"></div>';
         echo '</div>';
         echo '</div>';
+        } // fim: formulário de QR (Baileys/Evolution)
         
         // Script para criação de instância + QR code
         $jsBaseUrl = json_encode($baseUrlWA);
@@ -1492,7 +1749,8 @@ WAJS;
         echo '  qrArea.style.display = "block";';
         echo '  qrContainer.innerHTML = \'<div style="color:#666;padding:20px">Criando instância...</div>\';';
         echo '  qrMsg.textContent = "";';
-        echo '  fetch("/evolution_proxy.php?action=provision&instance=" + encodeURIComponent(instanceName))';
+        echo '  var provSel = document.getElementById("waInstProvider");';
+        echo '  fetch("/whatsapp_proxy.php?action=provision&instance=" + encodeURIComponent(instanceName) + (provSel ? "&provider=" + encodeURIComponent(provSel.value) : ""))';
         echo '  .then(function(r){ return r.json(); })';
         echo '  .then(function(data){';
         echo '    if(!data.success){ qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">Erro: \' + (data.error || "Falha ao criar") + \'</div>\'; return; }';
@@ -1501,13 +1759,13 @@ WAJS;
         echo '    formData.append("user_id", userId);';
         echo '    fetch("/admin_whatsapp_instance_link_post.php", {method:"POST", body: formData});';
         echo '    qrContainer.innerHTML = \'<div style="color:#666;padding:20px">Gerando QR Code...</div>\';';
-        echo '    fetch("/evolution_proxy.php?action=connect&instance=" + encodeURIComponent(instanceName))';
+        echo '    fetch("/whatsapp_proxy.php?action=connect&instance=" + encodeURIComponent(instanceName))';
         echo '    .then(function(r){ return r.json(); })';
         echo '    .then(function(connData){';
         echo '      if(connData.instance && connData.instance.state === "open"){ qrContainer.innerHTML = \'<div style="color:hsl(142,76%,36%);padding:20px;font-weight:700">Já conectado!</div>\'; setTimeout(function(){ location.reload(); }, 2000); return; }';
         echo '      var base64 = connData.base64 || (connData.qrcode && connData.qrcode.base64) || "";';
         echo '      if(base64){ qrContainer.innerHTML = \'<img src="\' + base64 + \'" style="max-width:260px;border-radius:8px">\'; qrMsg.innerHTML = \'<span style="color:#0ea5e9;font-weight:600">Escaneie o QR Code com o WhatsApp do usuário</span>\'; waInstPoll(instanceName); }';
-        echo '      else { qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">QR Code não disponível. Tente novamente.</div>\'; }';
+        echo '      else { qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">QR Code não disponível. Tente novamente.</div>\'; if(connData && (connData.error || connData.response)){ var dd = document.createElement("div"); dd.style.cssText = "font-size:12px;color:#991b1b;padding:0 20px 12px;word-break:break-word"; dd.textContent = "Detalhe: " + String(connData.error || "") + " " + (typeof connData.response === "string" ? connData.response.slice(0, 300) : ""); qrContainer.appendChild(dd); } }';
         echo '    });';
         echo '  })';
         echo '  .catch(function(e){ qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">Erro: \' + e.message + \'</div>\'; });';
@@ -1516,7 +1774,7 @@ WAJS;
         echo 'function waInstPoll(instName){';
         echo '  if(waInstInterval) clearInterval(waInstInterval);';
         echo '  waInstInterval = setInterval(function(){';
-        echo '    fetch("/evolution_proxy.php?action=status&instance=" + encodeURIComponent(instName))';
+        echo '    fetch("/whatsapp_proxy.php?action=status&instance=" + encodeURIComponent(instName))';
         echo '    .then(function(r){ return r.json(); })';
         echo '    .then(function(d){';
         // Número já usado em outra instância: a conexão nova foi desfeita (app/whatsapp_watchdog.php)
@@ -1541,7 +1799,7 @@ WAJS;
         echo '';
         echo 'window.waInstRemove = function(instanceName, instanceId){';
         echo '  if(!confirm("Deseja remover a instância \'" + instanceName + "\'?\\n\\nIsso vai desconectar o WhatsApp e remover o vínculo com o usuário.")) return;';
-        echo '  fetch("/evolution_proxy.php?action=logout&instance=" + encodeURIComponent(instanceName))';
+        echo '  fetch("/whatsapp_proxy.php?action=logout&instance=" + encodeURIComponent(instanceName))';
         echo '  .then(function(r){ return r.json(); })';
         echo '  .then(function(){';
         echo '    var formData = new FormData();';
@@ -1555,7 +1813,7 @@ WAJS;
         echo '';
         echo 'window.waInstDisconnect = function(instanceName){';
         echo '  if(!confirm("Desconectar a instância \'" + instanceName + "\'?\\n\\nO WhatsApp será deslogado, mas o vínculo com o(s) usuário(s) será mantido. Você poderá reconectar escaneando o QR Code.")) return;';
-        echo '  fetch("/evolution_proxy.php?action=logout&instance=" + encodeURIComponent(instanceName))';
+        echo '  fetch("/whatsapp_proxy.php?action=logout&instance=" + encodeURIComponent(instanceName))';
         echo '  .then(function(r){ return r.json().catch(function(){ return {success:true}; }); })';
         echo '  .then(function(){ location.reload(); })';
         echo '  .catch(function(e){ alert("Erro: " + e.message); location.reload(); });';
@@ -1569,13 +1827,13 @@ WAJS;
         echo '  if(qrArea){ qrArea.style.display = "block"; qrArea.scrollIntoView({behavior:"smooth", block:"center"}); }';
         echo '  qrContainer.innerHTML = \'<div style="color:#666;padding:20px">Reconectando \' + instanceName + \'...</div>\';';
         echo '  qrMsg.textContent = "";';
-        echo '  fetch("/evolution_proxy.php?action=connect&instance=" + encodeURIComponent(instanceName))';
+        echo '  fetch("/whatsapp_proxy.php?action=connect&instance=" + encodeURIComponent(instanceName))';
         echo '  .then(function(r){ return r.json(); })';
         echo '  .then(function(connData){';
         echo '    if(connData.instance && (connData.instance.state === "open" || connData.instance.state === "connected")){ qrContainer.innerHTML = \'<div style="color:hsl(142,76%,36%);padding:20px;font-weight:700">Já conectado!</div>\'; setTimeout(function(){ location.reload(); }, 1500); return; }';
         echo '    var base64 = connData.base64 || (connData.qrcode && connData.qrcode.base64) || "";';
         echo '    if(base64){ qrContainer.innerHTML = \'<img src="\' + base64 + \'" style="max-width:260px;border-radius:8px">\'; qrMsg.innerHTML = \'<span style="color:#0ea5e9;font-weight:600">Escaneie o QR Code com o WhatsApp para reconectar</span>\'; waInstPoll(instanceName); }';
-        echo '    else { qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">QR Code não disponível. Tente novamente.</div>\'; }';
+        echo '    else { qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">QR Code não disponível. Tente novamente.</div>\'; if(connData && (connData.error || connData.response)){ var dd = document.createElement("div"); dd.style.cssText = "font-size:12px;color:#991b1b;padding:0 20px 12px;word-break:break-word"; dd.textContent = "Detalhe: " + String(connData.error || "") + " " + (typeof connData.response === "string" ? connData.response.slice(0, 300) : ""); qrContainer.appendChild(dd); } }';
         echo '  })';
         echo '  .catch(function(e){ qrContainer.innerHTML = \'<div style="color:#ef4444;padding:20px">Erro: \' + e.message + \'</div>\'; });';
         echo '};';
@@ -1657,10 +1915,10 @@ WAJS;
                 $liId = (int)($li['id'] ?? 0);
                 $liWd = $liName !== '' ? wa_watchdog_get($liName) : null;
                 // O watchdog pode estar atrasado logo depois de ler o QR Code: se ele diz
-                // desconectada/aguardando QR, confere direto na Evolution antes de mostrar.
+                // desconectada/aguardando QR, confere direto na API do WhatsApp antes de mostrar.
                 if ($liWd && in_array($liWd['verdict'], ['dormant', 'awaiting_scan'], true)) {
                     try {
-                        $liProbe = (new EvolutionApiV1($baseUrlWA, $apiKeyWA, $liName))->connectionState();
+                        $liProbe = (new WhatsAppApi($baseUrlWA, $apiKeyWA, $liName))->connectionState();
                         $liProbeState = strtolower(trim((string)($liProbe['json']['instance']['state'] ?? ($liProbe['json']['state'] ?? ''))));
                         if (in_array($liProbeState, ['open', 'connected'], true)) {
                             $liWd['verdict'] = 'warming_up';
@@ -1670,19 +1928,19 @@ WAJS;
                             }
                         }
                     } catch (Throwable $e) {
-                        // Evolution não respondeu: mantém o veredito do watchdog
+                        // API do WhatsApp não respondeu: mantém o veredito do watchdog
                     }
                 }
                 if ($liWd) {
-                    // Watchdog já leu o estado real: não precisa consultar a Evolution linha a linha
+                    // Watchdog já leu o estado real: não precisa consultar a API do WhatsApp linha a linha
                     $liWdMap = ['open' => 'connected', 'connecting' => 'connecting'];
                     $liConnStatus = $liWdMap[$liWd['state']] ?? 'disconnected';
                 }
                 
-                // Verificar status REAL via Evolution API (atualiza banco se diferente)
+                // Verificar status REAL via API do WhatsApp (atualiza banco se diferente)
                 if ($liName !== '' && !$liWd) {
                     try {
-                        $liApi = new EvolutionApiV1($baseUrlWA, $apiKeyWA, $liName);
+                        $liApi = new WhatsAppApi($baseUrlWA, $apiKeyWA, $liName);
                         $liConnRes = $liApi->connectionState();
                         $liRealState = strtolower(trim((string)(
                             $liConnRes['json']['instance']['state'] 
@@ -1710,7 +1968,7 @@ WAJS;
                 }
                 
                 if ($liWd) {
-                    // Veredito do watchdog (eventos reais), no lugar do "open" da Evolution
+                    // Veredito do watchdog (eventos reais), no lugar do "open" da API do WhatsApp
                     $liV = wa_watchdog_verdict_view($liWd['verdict']);
                     $liAgo = wa_watchdog_ago($liWd['last_event_seconds']);
                     $statusBadge = '<span title="' . h($liV['hint']) . '" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;padding:3px 10px;border-radius:12px;white-space:nowrap;background:' . $liV['bg'] . ';color:' . $liV['color'] . '"><span style="width:8px;height:8px;border-radius:50%;background:' . $liV['dot'] . '"></span>' . h($liV['label']) . '</span>';
@@ -1765,10 +2023,14 @@ WAJS;
                 echo '<td style="text-align:center">' . ($liIsDefault ? '⭐' : '-') . '</td>';
                 echo '<td style="text-align:right">';
                 
-                // Botão Reconectar (para qualquer instância, inclusive a padrão)
-                echo '<button type="button" class="btn" style="font-size:11px;padding:4px 10px;margin-right:6px" onclick="waInstReconnect(\'' . h($liName) . '\')">🔄 Reconectar</button>';
+                // Botão Reconectar (para qualquer instância, inclusive a padrão) — só com QR Code
+                if ($waProv !== 'cloud') {
+                    echo '<button type="button" class="btn" style="font-size:11px;padding:4px 10px;margin-right:6px" onclick="waInstReconnect(\'' . h($liName) . '\')">🔄 Reconectar</button>';
+                } elseif (wa_cloud_instance($liName) === null) {
+                    echo '<span style="font-size:11px;color:hsl(var(--muted-foreground));margin-right:6px" title="Número conectado pelo QR Code (Baileys/Evolution): não envia pela API oficial">fora da API oficial</span>';
+                }
 
-                // Sincronizar: reenvia ao sistema o que ficou só na Evolution (watchdog
+                // Sincronizar: reenvia ao sistema o que ficou só na API do WhatsApp (watchdog
                 // /redispatch). Liberado 15 min depois da última reconexão/QR Code.
                 if (wa_watchdog_enabled()) {
                     $liSync = wa_redispatch_status($liName);
@@ -1780,8 +2042,8 @@ WAJS;
                     }
                 }
 
-                // Botão Desconectar (logout sem remover o vínculo) — só quando conectada
-                if ($liConnStatus === 'connected') {
+                // Botão Desconectar (logout sem remover o vínculo) — só quando conectada (não existe na API oficial)
+                if ($liConnStatus === 'connected' && $waProv !== 'cloud') {
                     echo '<button type="button" class="btn" style="font-size:11px;padding:4px 10px;margin-right:6px;background:#f59e0b;color:white;border:none" onclick="waInstDisconnect(\'' . h($liName) . '\')">⏸ Desconectar</button>';
                 }
 
@@ -1998,6 +2260,7 @@ WAJS;
         
         echo '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px">';
         echo '<a class="btn btnPrimary" href="/admin_whatsapp_events_edit.php">+ Criar Evento</a>';
+        echo '<a class="btn" href="/admin_whatsapp_teste_envio.php">⏱️ Envio de teste programado</a>';
         echo '</div>';
         
         if (empty($whatsappEvents)) {
@@ -2212,7 +2475,7 @@ WAJS;
             if (!isset($fields[$key])) continue;
             $label = $fields[$key];
             $val = $settings[$key] ?? '';
-            $isSensitive = in_array($key, ['cron.token', 'smtp.in.password', 'smtp.out.password', 'openai.api_key', 'evolution.api_key', 'zapsign.api_token'], true);
+            $isSensitive = in_array($key, ['cron.token', 'smtp.in.password', 'smtp.out.password', 'openai.api_key', 'baileys.api_key', 'zapsign.api_token'], true);
             $isTemplate = str_contains($key, 'template') || $key === 'openai.extract_prompt';
             
             if ($isSensitive) {
@@ -2248,6 +2511,9 @@ echo '<div style="display:flex;justify-content:flex-end;margin-top:20px">';
 echo '<button class="btn btnPrimary" type="button" onclick="document.getElementById(\'mainSettingsForm\').submit()">Salvar Configurações</button>';
 echo '</div>';
 echo '</form>';
+// Formulário da aba Ambiente / Banco (fora do principal: os campos usam form="dbEnvForm")
+echo '<form id="dbEnvForm" method="post" action="/admin_db_environment_post.php" onsubmit="var c=this.querySelector(\'[name=db_environment]:checked\')||document.querySelector(\'[form=dbEnvForm][name=db_environment]:checked\');'
+    . 'return confirm(\'Trocar o banco do sistema para \' + (c ? c.parentNode.querySelector(\'strong\').textContent : \'?\') + \'?\\n\\nVocê será deslogado e vai entrar de novo com um usuário desse banco.\');"></form>';
 
 echo '</section>';
 echo '</div>';
@@ -2273,6 +2539,8 @@ view_footer();
       if(targetPanel){
         targetPanel.classList.add("isActive");
       }
+      // Celular: as abas rolam para o lado; deixa a escolhida à vista
+      try { this.scrollIntoView({inline: "nearest", block: "nearest"}); } catch (err) {}
     });
   });
 

@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/app/bootstrap.php';
 
-// Proxy Evolution para o USUÁRIO COMUM operar SOMENTE as instâncias vinculadas
-// a ele próprio (via vínculo N:N ou legado). Diferente de evolution_proxy.php,
+// Proxy API do WhatsApp para o USUÁRIO COMUM operar SOMENTE as instâncias vinculadas
+// a ele próprio (via vínculo N:N ou legado). Diferente de whatsapp_proxy.php,
 // que exige a permissão admin.settings.manage, aqui basta estar logado — mas
 // validamos que a instância solicitada pertence ao usuário.
 auth_require_login();
@@ -17,11 +17,11 @@ $instanceName = trim((string)($_GET['instance'] ?? ''));
 
 $userId = auth_user_id();
 
-$baseUrl = trim((string)admin_setting_get('evolution.base_url', ''));
-$apiKey = trim((string)admin_setting_get('evolution.api_key', ''));
+$baseUrl = trim((string)wa_api_base_url());
+$apiKey = trim((string)wa_api_key());
 
 if ($baseUrl === '' || $apiKey === '') {
-    echo json_encode(['error' => 'Evolution API não configurada']);
+    echo json_encode(['error' => 'API do WhatsApp não configurada']);
     exit;
 }
 if ($instanceName === '') {
@@ -51,46 +51,29 @@ if (!in_array($action, ['status', 'connect', 'logout'], true)) {
 }
 
 /**
- * Configura o webhook da instância (mesmo padrão do evolution_proxy.php),
+ * Configura o webhook da instância (mesmo padrão do whatsapp_proxy.php),
  * apontando para /chat_webhook.php.
  */
 function myWaConfigureWebhook(string $baseUrl, string $apiKey, string $instanceName): bool
 {
-    $publicUrl = trim((string)admin_setting_get('app.public_base_url', ''));
-    if ($publicUrl === '') {
-        $publicUrl = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https' : 'http')
-            . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost');
-    }
-    $webhookUrl = rtrim($publicUrl, '/') . '/chat_webhook.php';
+    // EndereÃ§o configurado em ConfiguraÃ§Ãµes â†’ WhatsApp ConexÃ£o (ou o do sistema)
+    $webhookUrl = whatsapp_webhook_public_url();
 
     // Configuração única (modelo helpdeskON): app/whatsapp_webhook_config.php
     $payload = whatsapp_webhook_payload($webhookUrl);
 
-    $ch = curl_init($baseUrl . '/webhook/set/' . urlencode($instanceName));
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-    curl_setopt($ch, CURLOPT_HTTPHEADER, ['apikey: ' . $apiKey, 'Content-Type: application/json']);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
-    curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    $httpCode = wa_raw_request('POST', $baseUrl . '/webhook/set/' . urlencode($instanceName), $payload, 15)['status'];
 
     return ($httpCode >= 200 && $httpCode < 300);
 }
 
 try {
     if ($action === 'logout') {
-        $ch = curl_init($baseUrl . '/instance/logout/' . urlencode($instanceName));
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'DELETE');
-        curl_setopt($ch, CURLOPT_HTTPHEADER, ['apikey: ' . $apiKey]);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-        curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        if (!wa_provider_can('logout')) {
+            echo json_encode(['success' => false, 'message' => wa_provider_cannot_reason('logout')], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $httpCode = wa_raw_request('DELETE', $baseUrl . '/instance/logout/' . urlencode($instanceName), null, 30)['status'];
 
         $ok = $httpCode >= 200 && $httpCode < 300;
         if ($ok) {
@@ -104,6 +87,8 @@ try {
     }
 
     if ($action === 'connect') {
+        // Instância que ainda não existe no serviço (ex.: vinda da Evolution): cria
+        wa_service_ensure_instance($instanceName);
         // Configurar webhook antes de gerar o QR.
         myWaConfigureWebhook($baseUrl, $apiKey, $instanceName);
         $url = $baseUrl . '/instance/connect/' . urlencode($instanceName);
@@ -111,14 +96,9 @@ try {
         $url = $baseUrl . '/instance/connectionState/' . urlencode($instanceName);
     }
 
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, ['apikey: ' . $apiKey]);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    $rawRes = wa_raw_request('GET', $url, null, 30);
+    $response = $rawRes['body'];
+    $httpCode = $rawRes['status'];
 
     if ($httpCode >= 200 && $httpCode < 300) {
         if ($action === 'status') {
@@ -182,7 +162,7 @@ try {
     } elseif ($httpCode === 404) {
         echo json_encode(['error' => 'instance_not_found', 'code' => 404, 'instance' => $instanceName]);
     } else {
-        echo json_encode(['error' => 'Erro na API Evolution. Código: ' . $httpCode, 'response' => $response]);
+        echo json_encode(['error' => 'Erro na API API do WhatsApp. Código: ' . $httpCode, 'response' => $response]);
     }
 } catch (Throwable $e) {
     echo json_encode(['error' => 'Erro: ' . $e->getMessage()]);

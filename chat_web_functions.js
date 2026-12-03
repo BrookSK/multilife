@@ -18,6 +18,34 @@ window.onerror = function(msg, url, line, col, error) {
   return false;
 };
 
+// DURAÇÃO DOS ÁUDIOS (início)
+// Áudio gravado no navegador (WebM) pode vir sem a duração gravada no arquivo: o
+// player mostra só "0:00" em vez de "0:00 / 0:05". Antes de tocar, o navegador é
+// levado ao fim do arquivo (aí descobre a duração) e volta ao início.
+function chatAudioFixDuration(a) {
+  if (!a || a.tagName !== 'AUDIO' || a.getAttribute('data-dur-fix') || isFinite(a.duration) || !a.paused || a.currentTime > 0) return;
+  a.setAttribute('data-dur-fix', '1');
+  var back = function () {
+    if (!isFinite(a.duration)) return;
+    a.removeEventListener('durationchange', back);
+    a.removeEventListener('timeupdate', back);
+    try { a.currentTime = 0; } catch (e) {}
+  };
+  a.addEventListener('durationchange', back);
+  a.addEventListener('timeupdate', back);
+  try { a.currentTime = 1e7; } catch (e) {}
+}
+document.addEventListener('loadedmetadata', function (e) { chatAudioFixDuration(e.target); }, true);
+function chatAudioFixAll() {
+  document.querySelectorAll('audio').forEach(function (a) { if (a.readyState >= 1) chatAudioFixDuration(a); });
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', chatAudioFixAll);
+} else {
+  chatAudioFixAll();
+}
+// DURAÇÃO DOS ÁUDIOS (fim)
+
 // Funções de modal
 function openNewChatModal() {
   const modal = document.getElementById("newChatModal");
@@ -80,6 +108,13 @@ function closeInfoPanel() {
 function toggleInfoPanel(show) {
   var container = document.getElementById('whatsappContainer');
   if (!container) return;
+  // Celular: os detalhes abrem por cima da conversa (tela cheia) e não mexem na preferência do computador
+  if (window.matchMedia && window.matchMedia('(max-width: 980px)').matches) {
+    var open = (typeof show === 'boolean') ? show : !container.classList.contains('info-open-m');
+    container.classList.toggle('info-open-m', open);
+    document.body.style.overflow = open ? 'hidden' : '';
+    return;
+  }
   var hide = (typeof show === 'boolean') ? !show : !container.classList.contains('info-hidden');
   container.classList.toggle('info-hidden', hide);
   try { localStorage.setItem('chatInfoPanelHidden', hide ? '1' : '0'); } catch (e) {}
@@ -279,7 +314,7 @@ function sendGroupInvite() {
 }
 
 // Outras funções auxiliares
-function syncEvolution() {
+function syncWhatsAppGroups() {
   const btn = document.getElementById("syncBtn");
   const icon = document.getElementById("syncIcon");
   btn.disabled = true;
@@ -290,7 +325,7 @@ function syncEvolution() {
   const instanceQS = instance ? ("&instance=" + encodeURIComponent(instance)) : "";
 
   // 1) Grupos
-  fetch("/chat_sync_evolution.php")
+  fetch("/chat_sync_groups.php")
     .then(r => r.json())
     .then(data => {
       // 2) Conversas/contatos existentes na instância (popula a lista)
@@ -871,12 +906,13 @@ async function sendMediaMessage() {
       window.location.reload();
     } else {
       console.error('Erro no upload:', data.error);
-      alert('Erro ao enviar mídia: ' + (data.error || 'Erro desconhecido'));
+      alert(data.error || 'Não foi possível enviar o arquivo.');
       loadingDiv.remove();
     }
   } catch (error) {
     console.error('Exception ao enviar mídia:', error);
-    alert('Erro ao enviar mídia: ' + error.message);
+    // Resposta que não é JSON (ex.: página de erro do servidor): mensagem simples
+    alert('Não foi possível enviar o arquivo. Tente de novo; se continuar, veja Configurações → Eventos do WhatsApp.');
     loadingDiv.remove();
   }
   
@@ -974,6 +1010,10 @@ function checkForNewMessages() {
     .then(data => {
       isPolling = false;
       if (abortTimer) clearTimeout(abortTimer);
+      // API oficial: falha de entrega avisada depois do envio (mensagem já na tela)
+      if (Array.isArray(data.failed) && data.failed.length) {
+        chatMarkFailed(data.failed);
+      }
       if (data.messages && data.messages.length > 0) {
         const container = document.getElementById('messagesContainer');
         if (!container) return;
@@ -1052,6 +1092,11 @@ function appendMessageToDOM(msg) {
   const messageClass = isFromMe ? 'out' : 'in';
   const timestamp = msg.message_timestamp ? formatTimestamp(msg.message_timestamp) : '';
   const messageType = msg.message_type || 'text';
+  // Aviso do WhatsApp no grupo (entrou/saiu pelo link): igual ao PHP de chat_web.php
+  if (messageType === 'system') {
+    container.insertAdjacentHTML('beforeend', '<div class="whatsapp-system-msg"' + (dedupKey ? ' data-msg-id="' + escapeHtml(dedupKey) + '"' : '') + (msg.id ? ' data-row-id="' + escapeHtml(String(msg.id)) + '"' : '') + '><span>' + escapeHtml(msg.message_text || '') + (timestamp ? ' · ' + escapeHtml(timestamp) : '') + '</span></div>');
+    return;
+  }
   const text = msg.message_text || '';
   const mediaUrl = msg.media_url || '';
   const quotedText = msg.quoted_message_text || '';
@@ -1098,7 +1143,11 @@ function appendMessageToDOM(msg) {
     const docHref = msg.id ? ('/chat_media_download.php?id=' + encodeURIComponent(msg.id)) : mediaUrl;
     html += '<a href="' + escapeHtml(docHref) + '" download title="Baixar arquivo no computador" style="display:flex;align-items:center;gap:12px;padding:12px 16px;background:rgba(0,0,0,.04);border:1px solid rgba(0,0,0,.08);border-radius:10px;text-decoration:none;color:inherit;min-width:240px;max-width:320px">';
     html += '<div style="width:40px;height:40px;border-radius:8px;background:#dc3545;display:flex;align-items:center;justify-content:center;flex-shrink:0"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/></svg></div>';
-    html += '<div style="flex:1;min-width:0;overflow:hidden"><div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + escapeHtml(docFilename) + '</div></div>';
+    const docSize = msg.media_size ? (Number(msg.media_size) / 1024).toFixed(1).replace('.', ',') + ' KB' : '';
+    html += '<div style="flex:1;min-width:0;overflow:hidden"><div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + escapeHtml(docFilename) + '</div>'
+      + (docSize ? '<div style="font-size:11px;color:#667781;margin-top:2px">' + escapeHtml(docSize) + '</div>' : '') + '</div>';
+    // Mesmo ícone de download da página carregada
+    html += '<div style="flex-shrink:0;color:#667781"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></div>';
     html += '</a>';
   } else if (messageType === 'sticker' && mediaUrl) {
     html += '<div style="margin-bottom:4px"><img src="' + escapeHtml(mediaUrl) + '" alt="Sticker" style="max-width:150px;max-height:150px">' + downloadBtn + '</div>';
@@ -1124,6 +1173,9 @@ function appendMessageToDOM(msg) {
   }
   
   html += '<div class="whatsapp-message-time">' + escapeHtml(timestamp) + '</div>';
+  if (isFromMe && msg.send_error) {
+    html += '<div class="whatsapp-send-error">⚠️ Não entregue: ' + escapeHtml(msg.send_error) + '</div>';
+  }
   html += '</div></div>';
   
   // Remover mensagem de "chat vazio" se existir
@@ -1131,6 +1183,20 @@ function appendMessageToDOM(msg) {
   if (emptyChat) emptyChat.remove();
   
   container.insertAdjacentHTML('beforeend', html);
+}
+
+// Marca como "não entregue" as bolhas que a API oficial avisou depois do envio
+function chatMarkFailed(list) {
+  const container = document.getElementById('messagesContainer');
+  if (!container) return;
+  var cssEsc = function (v) { return (window.CSS && CSS.escape) ? CSS.escape(String(v)) : String(v); };
+  list.forEach(function (f) {
+    var el = container.querySelector('[data-msg-id="' + cssEsc(f.key) + '"]') || (f.row_id ? container.querySelector('[data-row-id="' + cssEsc(f.row_id) + '"]') : null);
+    if (!el) return;
+    var bubble = el.querySelector('.whatsapp-message-bubble');
+    if (!bubble || bubble.querySelector('.whatsapp-send-error')) return;
+    bubble.insertAdjacentHTML('beforeend', '<div class="whatsapp-send-error">⚠️ Não entregue: ' + escapeHtml(f.error) + '</div>');
+  });
 }
 
 function formatTimestamp(unixTs) {
@@ -1310,10 +1376,10 @@ function refreshChatList() {
     .finally(() => { _listRefreshing = false; });
 }
 
-// SINCRONIZAÇÃO DE RESERVA: busca na Evolution as últimas mensagens da conversa
+// SINCRONIZAÇÃO DE RESERVA: busca na API do WhatsApp as últimas mensagens da conversa
 // aberta e grava as que faltam (ex.: resposta enviada pelo celular que o webhook
 // não entregou). O polling mostra as novas em seguida.
-function syncOpenChatFromEvolution() {
+function syncOpenChatFromWhatsApp() {
   if (!window.chatId || window.chatId.indexOf('@g.us') !== -1 || document.hidden) return;
   const inst = chatCurrentInstance();
   fetch('/chat_sync_recent.php?chat_id=' + encodeURIComponent(window.chatId) + (inst ? '&instance=' + encodeURIComponent(inst) : ''), { credentials: 'same-origin', cache: 'no-store' })
@@ -1328,12 +1394,12 @@ function startChatPolling() {
     // A cada 2s (a consulta é leve: só mensagens com id maior que o último exibido)
     setInterval(checkForNewMessages, 2000);
     // Só ao abrir a conversa e ao voltar para a aba: a busca de mensagens na
-    // Evolution é pesada no banco dela (sem índice) e repetir a cada 30s por
+    // API do WhatsApp é pesada no banco dela (sem índice) e repetir a cada 30s por
     // conversa aberta somava carga justamente no que está lento.
-    setTimeout(syncOpenChatFromEvolution, 800);
+    setTimeout(syncOpenChatFromWhatsApp, 800);
     // Ao voltar para a aba do navegador, sincroniza na hora
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) { syncOpenChatFromEvolution(); checkForNewMessages(); refreshChatList(); }
+      if (!document.hidden) { syncOpenChatFromWhatsApp(); checkForNewMessages(); refreshChatList(); }
     });
     console.log("✅ Polling iniciado para chat:", window.chatId, "| lastTimestamp:", window.lastTimestamp);
   }

@@ -20,6 +20,16 @@ $now = (new DateTime('now'))->format('Y-m-d H:i:s');
 
 $db = db();
 
+// Serviço WhatsApp: mantém ligado e configurado (no máximo 1 vez a cada 50 s).
+// Este cron já roda a cada minuto, então cobre os horários sem ninguém logado.
+if ($onlyJobId <= 0 && function_exists('wa_service_keepalive')) {
+    try { wa_service_keepalive(); } catch (Throwable $e) { /* nunca atrapalha a fila */ }
+}
+// Envio de teste programado (Configurações → WhatsApp): sai na hora marcada
+if ($onlyJobId <= 0 && function_exists('wa_test_tick')) {
+    try { wa_test_tick(40); } catch (Throwable $e) { error_log('[CRON] envio de teste: ' . $e->getMessage()); }
+}
+
 // Recuperação de jobs ÓRFÃOS: se o worker morreu no meio (timeout do PHP/cron),
 // o job fica preso em 'running' e nunca mais é reprocessado. Após 10 minutos sem
 // conclusão, devolve para 'error' (dentro do limite de tentativas) para que seja
@@ -88,6 +98,10 @@ $claimJob = $db->prepare(
 );
 
 if (count($jobs) === 0) {
+    // API oficial: convites automáticos para os grupos (se ligado; no máximo 1 vez a cada 30 min)
+    if ($onlyJobId <= 0 && function_exists('wa_cloud_auto_invites_tick')) {
+        try { wa_cloud_auto_invites_tick(); } catch (Throwable $e) { error_log('[CRON] convites automáticos: ' . $e->getMessage()); }
+    }
     echo "OK: no jobs\n";
     exit;
 }
@@ -121,6 +135,10 @@ $dead = 0;
 foreach ($jobs as $j) {
     $id = (int)$j['id'];
     $provider = (string)$j['provider'];
+    // Jobs enfileirados antes da troca para o Baileys usavam o nome antigo
+    if ($provider === 'evolution') {
+        $provider = 'whatsapp';
+    }
     $action = (string)$j['action'];
 
     $attempts = (int)$j['attempts'];
@@ -149,7 +167,7 @@ foreach ($jobs as $j) {
             'id' => $id,
         ]);
 
-        if ($provider === 'evolution' && $action === 'patient_notify_appointment') {
+        if ($provider === 'whatsapp' && $action === 'patient_notify_appointment') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -231,11 +249,11 @@ foreach ($jobs as $j) {
                 '{feedback_url}' => $feedbackUrl,
             ]);
 
-            $api = new EvolutionApiV1();
+            $api = new WhatsAppApi();
             $res = $api->sendText($digits, $msg);
             $ok = isset($res['status']) && (int)$res['status'] >= 200 && (int)$res['status'] < 300;
             if (!$ok) {
-                throw new RuntimeException('Evolution HTTP ' . (string)($res['status'] ?? '')); 
+                throw new RuntimeException('API do WhatsApp HTTP ' . (string)($res['status'] ?? '')); 
             }
 
             $updRun->execute([
@@ -251,7 +269,7 @@ foreach ($jobs as $j) {
             continue;
         }
 
-        if ($provider === 'evolution' && $action === 'professional_docs_approved_notify') {
+        if ($provider === 'whatsapp' && $action === 'professional_docs_approved_notify') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -314,11 +332,11 @@ foreach ($jobs as $j) {
                 '{name}' => (string)($row['professional_name'] ?? ''),
             ]);
 
-            $api = new EvolutionApiV1();
+            $api = new WhatsAppApi();
             $res = $api->sendText($digits, $msg);
             $ok = isset($res['status']) && (int)$res['status'] >= 200 && (int)$res['status'] < 300;
             if (!$ok) {
-                throw new RuntimeException('Evolution HTTP ' . (string)($res['status'] ?? ''));
+                throw new RuntimeException('API do WhatsApp HTTP ' . (string)($res['status'] ?? ''));
             }
 
             $updRun->execute([
@@ -487,7 +505,7 @@ foreach ($jobs as $j) {
             continue;
         }
 
-        if ($provider === 'evolution' && $action === 'professional_application_notify') {
+        if ($provider === 'whatsapp' && $action === 'professional_application_notify') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -531,11 +549,11 @@ foreach ($jobs as $j) {
                 '{application_id}' => (string)$applicationId,
             ]);
 
-            $api = new EvolutionApiV1();
+            $api = new WhatsAppApi();
             $res = $api->sendText($digits, $msg);
             $ok = isset($res['status']) && (int)$res['status'] >= 200 && (int)$res['status'] < 300;
             if (!$ok) {
-                throw new RuntimeException('Evolution HTTP ' . (string)($res['status'] ?? ''));
+                throw new RuntimeException('API do WhatsApp HTTP ' . (string)($res['status'] ?? ''));
             }
 
             $updRun->execute([
@@ -718,7 +736,7 @@ foreach ($jobs as $j) {
         }
 
         // ITEM 17: Adicionar profissionais a um grupo de captação em lote (background)
-        if ($provider === 'evolution' && $action === 'demand_dispatch_add_members') {
+        if ($provider === 'whatsapp' && $action === 'demand_dispatch_add_members') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -737,15 +755,15 @@ foreach ($jobs as $j) {
                 db()->prepare("UPDATE demand_dispatch_runs SET status = 'processing' WHERE id = ? AND status = 'queued'")->execute([$runId]);
             } catch (Throwable $e) {}
 
-            // Instanciar Evolution com a instância resolvida (evita re-probing custoso)
+            // Instanciar API do WhatsApp com a instância resolvida (evita re-probing custoso)
             try {
-                $api = new EvolutionApiV1(
-                    (string)admin_setting_get('evolution.base_url', ''),
-                    (string)admin_setting_get('evolution.api_key', ''),
-                    $instanceName !== '' ? $instanceName : (string)admin_setting_get('evolution.instance', '')
+                $api = new WhatsAppApi(
+                    (string)wa_api_base_url(),
+                    (string)wa_api_key(),
+                    $instanceName !== '' ? $instanceName : (string)wa_default_instance()
                 );
             } catch (Throwable $e) {
-                throw new RuntimeException('Evolution API não configurada: ' . $e->getMessage());
+                throw new RuntimeException('API do WhatsApp não configurada: ' . $e->getMessage());
             }
 
             // Idempotência: processar apenas os que ainda estão pendentes
@@ -761,14 +779,14 @@ foreach ($jobs as $j) {
             $errorInBatch = 0;
 
             if (!empty($toProcess)) {
-                // Montar JIDs para a Evolution
+                // Montar JIDs para a API do WhatsApp
                 $jids = array_map(fn($p) => $p . '@s.whatsapp.net', $toProcess);
                 $addOk = false;
                 $addErrMsg = null;
                 try {
                     // Só adiciona quem AINDA NÃO é membro: re-adicionar membros
                     // existentes (ou o próprio número) derruba a sessão do
-                    // WhatsApp na Evolution. Sem conseguir ler os membros, não adiciona.
+                    // WhatsApp na API do WhatsApp. Sem conseguir ler os membros, não adiciona.
                     $present = dispatch_group_member_keys($api, $groupJid);
                     if ($present === null) {
                         throw new RuntimeException('Não foi possível ler os membros do grupo (instância desconectada?) — adição não realizada.');
@@ -848,7 +866,7 @@ foreach ($jobs as $j) {
         // sincronizar membros, enviar a mensagem) incluindo o próprio
         // demands_dispatch_whatsapp_post.php em "modo worker". O progresso é
         // reportado em demand_dispatch_runs (lido pelo popup da tela).
-        if ($provider === 'evolution' && $action === 'demand_dispatch_run') {
+        if ($provider === 'whatsapp' && $action === 'demand_dispatch_run') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -911,7 +929,7 @@ foreach ($jobs as $j) {
             continue;
         }
 
-        if ($provider === 'evolution' && $action === 'professional_onboarding_credentials') {
+        if ($provider === 'whatsapp' && $action === 'professional_onboarding_credentials') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -941,11 +959,11 @@ foreach ($jobs as $j) {
                 '{login_url}' => $loginUrl,
             ]);
 
-            $api = new EvolutionApiV1();
+            $api = new WhatsAppApi();
             $res = $api->sendText($digits, $msg);
             $ok = isset($res['status']) && (int)$res['status'] >= 200 && (int)$res['status'] < 300;
             if (!$ok) {
-                throw new RuntimeException('Evolution HTTP ' . (string)($res['status'] ?? ''));
+                throw new RuntimeException('API do WhatsApp HTTP ' . (string)($res['status'] ?? ''));
             }
 
             $updRun->execute([
@@ -1011,7 +1029,7 @@ foreach ($jobs as $j) {
             continue;
         }
 
-        if ($provider === 'evolution' && $action === 'professional_doc_reminder') {
+        if ($provider === 'whatsapp' && $action === 'professional_doc_reminder') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -1059,11 +1077,11 @@ foreach ($jobs as $j) {
                 '{days_overdue}' => (string)$daysOverdue,
             ]);
 
-            $api = new EvolutionApiV1();
+            $api = new WhatsAppApi();
             $res = $api->sendText($digits, $msg);
             $ok = isset($res['status']) && (int)$res['status'] >= 200 && (int)$res['status'] < 300;
             if (!$ok) {
-                throw new RuntimeException('Evolution HTTP ' . (string)($res['status'] ?? ''));
+                throw new RuntimeException('API do WhatsApp HTTP ' . (string)($res['status'] ?? ''));
             }
 
             $updRun->execute([
@@ -1081,7 +1099,7 @@ foreach ($jobs as $j) {
 
         // Zoho Forms (faturamento) → WhatsApp. Payload já vem com telefone
         // normalizado e mensagem montada pelo webhook; aqui só enviamos.
-        if ($provider === 'evolution' && $action === 'zoho_billing_notify') {
+        if ($provider === 'whatsapp' && $action === 'zoho_billing_notify') {
             if (!is_array($payload)) {
                 throw new RuntimeException('Payload inválido (esperado JSON).');
             }
@@ -1155,6 +1173,12 @@ foreach ($jobs as $j) {
         integration_log($provider, 'job ' . $action, 'error', null, $payload, null, $err, $attempts);
         continue;
     }
+}
+
+// API oficial: convites automáticos para os grupos (se ligado; no máximo 1 vez a cada 30 min).
+// Roda depois da fila para não atrasar os jobs.
+if ($onlyJobId <= 0 && function_exists('wa_cloud_auto_invites_tick')) {
+    try { wa_cloud_auto_invites_tick(); } catch (Throwable $e) { error_log('[CRON] convites automáticos: ' . $e->getMessage()); }
 }
 
 echo 'OK: success=' . $success . ' failed=' . $failed . ' dead=' . $dead . "\n";

@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/app/bootstrap.php';
 
 auth_require_login();
+wa_cloud_page_guard('Este envio antigo');
 
 $chatId = trim($_POST['chat_id'] ?? '');
 $message = trim($_POST['message'] ?? '');
@@ -15,14 +16,14 @@ if (empty($chatId) || empty($message)) {
     exit;
 }
 
-$baseUrl = admin_setting_get('evolution.base_url');
-$apiKey = admin_setting_get('evolution.api_key');
+$baseUrl = wa_api_base_url();
+$apiKey = wa_api_key();
 $_currentUserId = (int)($_SESSION['auth_user_id'] ?? 0);
 $_userInst = whatsapp_get_user_instance($_currentUserId);
-$instanceName = $_userInst ? $_userInst['instance_name'] : admin_setting_get('evolution.instance');
+$instanceName = $_userInst ? $_userInst['instance_name'] : wa_default_instance();
 
 if (empty($baseUrl) || empty($apiKey) || empty($instanceName)) {
-    flash_set('error', 'Evolution API não configurada.');
+    flash_set('error', 'API do WhatsApp não configurada.');
     header('Location: /chat_web.php');
     exit;
 }
