@@ -25,6 +25,10 @@ $db = db();
 if ($onlyJobId <= 0 && function_exists('wa_service_keepalive')) {
     try { wa_service_keepalive(); } catch (Throwable $e) { /* nunca atrapalha a fila */ }
 }
+// Envio de teste programado (Configurações → WhatsApp): sai na hora marcada
+if ($onlyJobId <= 0 && function_exists('wa_test_tick')) {
+    try { wa_test_tick(40); } catch (Throwable $e) { error_log('[CRON] envio de teste: ' . $e->getMessage()); }
+}
 
 // Recuperação de jobs ÓRFÃOS: se o worker morreu no meio (timeout do PHP/cron),
 // o job fica preso em 'running' e nunca mais é reprocessado. Após 10 minutos sem
