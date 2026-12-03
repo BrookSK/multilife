@@ -46,7 +46,7 @@ if (wa_provider_in_use('gowa')) {
 }
 $linkedDevices = [];
 foreach ($rows as $i => $r) {
-    $did = trim((string)($r['gowa_device_id'] ?? '')) !== '' ? (string)$r['gowa_device_id'] : (string)$r['instance_name'];
+    $did = wa_gowa_device_id((string)$r['instance_name'], $r);
     $rows[$i]['_device'] = $did;
     $rows[$i]['_exists'] = isset($devices[$did]);
     $linkedDevices[$did] = (string)$r['instance_name'];
@@ -158,6 +158,11 @@ if (is_array($testResult)) {
 }
 
 // ---------- 1. Servidor ----------
+if (wa_gowa_device_prefix() !== '') {
+    echo '<div class="gwBanner gwWarn" style="margin-bottom:14px">🧪 <strong>Este sistema é o BETA.</strong> No GOWA ele usa só aparelhos próprios, com nome começando por <code>'
+        . h(wa_gowa_device_prefix()) . '</code>, e não vê nem mexe nos aparelhos da produção. Os números copiados da produção aparecem desconectados aqui: '
+        . 'para testar, conecte cada um pelo QR Code (cria o aparelho <code>' . h(wa_gowa_device_prefix()) . '&lt;nome&gt;</code>). As mensagens desse aparelho chegam só no beta.</div>';
+}
 echo '<section class="gwCard">';
 echo '<h2><span class="gwStep">1</span> Servidor do GOWA ' . ($health['ok'] ? $pill('open') : '') . '</h2>';
 echo '<p class="gwHelp">Endereço da API do GOWA (o mesmo do painel), com a porta. O usuário e a senha são os do Basic Auth do GOWA. '
@@ -248,7 +253,7 @@ if (!$health['ok']) {
         echo '<div class="gwPair" style="display:none"><div class="gwInline"><input type="tel" class="gwPairPhone" placeholder="Número do celular com DDD (ex.: 17991429485)" value="' . h($num) . '"><button type="button" class="btn btnPrimary" onclick="gwPair(\'' . $idAttr . '\')">Gerar código</button></div></div>';
         echo '<div class="gwQrBox"></div>';
         // Vincular a outro aparelho do GOWA
-        if ($freeDevices || trim((string)($r['gowa_device_id'] ?? '')) !== '') {
+        if ($freeDevices || $r['_device'] !== wa_gowa_device_default_id((string)$r['instance_name'])) {
             echo '<details><summary class="gwMuted" style="cursor:pointer">Usar outro aparelho que já existe no GOWA</summary>';
             echo '<form method="post" action="/admin_whatsapp_gowa_post.php" class="gwInline" style="margin-top:8px"><input type="hidden" name="action" value="link_device"><input type="hidden" name="instance" value="' . $safe . '">';
             echo '<select name="device_id"><option value="">' . h($name) . ' (mesmo nome)</option>';

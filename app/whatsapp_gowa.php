@@ -225,6 +225,14 @@ function wa_gowa_ensure_schema(): void
 function wa_gowa_http(string $method, string $path, array $query = [], $body = null, ?string $deviceId = null, int $timeoutSeconds = 30, array $opts = []): array
 {
     $method = strtoupper($method);
+    // Trava beta x produção: nenhuma chamada para um aparelho do outro sistema
+    $pathDevice = preg_match('~^/?devices/([^/?]+)~', $path, $pm) ? rawurldecode($pm[1]) : '';
+    foreach ([(string)$deviceId, $pathDevice] as $chk) {
+        if ($chk !== '' && !wa_gowa_device_is_ours($chk)) {
+            return ['status' => 403, 'headers_raw' => '', 'body_raw' => '', 'json' => null,
+                'error' => 'Aparelho "' . $chk . '" é do outro sistema (beta x produção): chamada bloqueada'];
+        }
+    }
     $base = wa_gowa_base_url();
     $url = preg_match('#^https?://#i', $path) ? $path : $base . '/' . ltrim($path, '/');
     if ($query) {
@@ -479,18 +487,65 @@ function wa_gowa_instance_row(string $instanceName): ?array
     }
 }
 
-/** Id do device no GOWA para a instância (o vinculado na tela, senão o próprio nome). */
+/**
+ * BETA x PRODUÇÃO no MESMO servidor GOWA: cada sistema só usa os SEUS aparelhos.
+ * O GOWA manda as mensagens de cada aparelho para um único endereço; com os dois
+ * sistemas usando o mesmo aparelho, um tomava o webhook do outro a cada 10 min e as
+ * mensagens caíam ora num, ora no outro. Agora:
+ *  - BETA (config/config.php → env "beta"): aparelhos "beta-<instância>". Nunca lê,
+ *    grava webhook, conecta ou desconecta um aparelho sem esse prefixo;
+ *  - PRODUÇÃO/LOCAL: como sempre (aparelho = nome da instância) e ignora os "beta-".
+ * Variável de ambiente GOWA_DEVICE_PREFIX troca o prefixo ("none" = sem prefixo).
+ */
+function wa_gowa_device_prefix(): string
+{
+    static $p = null;
+    if ($p !== null) {
+        return $p;
+    }
+    $v = wa_gowa_env('GOWA_DEVICE_PREFIX');
+    if ($v !== '') {
+        return $p = strtolower($v) === 'none' ? '' : (string)preg_replace('/[^A-Za-z0-9_.\-]/', '', $v);
+    }
+    $cfg = $GLOBALS['config'] ?? null;
+    if (!is_array($cfg) || !isset($cfg['env'])) {
+        $cfg = require dirname(__DIR__) . '/config/config.php';
+    }
+    return $p = ((string)($cfg['env'] ?? 'production')) === 'beta' ? 'beta-' : '';
+}
+
+/** O aparelho do GOWA é deste sistema? (o beta só os "beta-"; a produção todos menos esses) */
+function wa_gowa_device_is_ours(string $deviceId): bool
+{
+    $p = wa_gowa_device_prefix();
+    return $p !== '' ? str_starts_with($deviceId, $p) : !str_starts_with($deviceId, 'beta-');
+}
+
+/** Aparelho padrão da instância neste sistema (produção: o próprio nome; beta: "beta-" + nome). */
+function wa_gowa_device_default_id(string $instanceName): string
+{
+    return wa_gowa_device_prefix() . $instanceName;
+}
+
+/**
+ * Id do device no GOWA para a instância: o vinculado na tela (se for deste sistema),
+ * senão o padrão. No beta, um vínculo copiado do banco da produção é ignorado.
+ */
 function wa_gowa_device_id(string $instanceName, ?array $row = null): string
 {
     $row = $row ?? wa_gowa_instance_row($instanceName);
     $d = trim((string)($row['gowa_device_id'] ?? ''));
-    return $d !== '' ? $d : $instanceName;
+    return $d !== '' && wa_gowa_device_is_ours($d) ? $d : wa_gowa_device_default_id($instanceName);
 }
 
 /** Instância do sistema de um evento do GOWA (session_id = id do device; device_id = JID do número). */
 function wa_gowa_instance_for_event(string $sessionId, string $deviceJid = '', string $hint = ''): string
 {
     wa_gowa_ensure_schema();
+    // Evento de um aparelho do OUTRO sistema (beta x produção): não é deste sistema
+    if ($sessionId !== '' && !wa_gowa_device_is_ours($sessionId)) {
+        return '';
+    }
     try {
         if ($hint !== '') {
             $st = db()->prepare("SELECT instance_name FROM whatsapp_instances WHERE instance_name = ? AND status = 'active' LIMIT 1");
@@ -500,11 +555,11 @@ function wa_gowa_instance_for_event(string $sessionId, string $deviceJid = '', s
             }
         }
         if ($sessionId !== '') {
-            $st = db()->prepare("SELECT instance_name FROM whatsapp_instances WHERE status = 'active'
-                                 AND (gowa_device_id = ? OR ((gowa_device_id IS NULL OR gowa_device_id = '') AND instance_name = ?)) ORDER BY id DESC LIMIT 1");
-            $st->execute([$sessionId, $sessionId]);
-            if ($n = $st->fetchColumn()) {
-                return (string)$n;
+            // Aparelho de cada instância pela mesma regra do envio (prefixo do beta incluído)
+            foreach (db()->query("SELECT * FROM whatsapp_instances WHERE status = 'active' ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                if (wa_gowa_device_id((string)$r['instance_name'], $r) === $sessionId) {
+                    return (string)$r['instance_name'];
+                }
             }
         }
         $digits = (string)preg_replace('/\D+/', '', (string)preg_replace('/[:@].*$/', '', $deviceJid));
@@ -535,7 +590,10 @@ function wa_gowa_devices(bool $refresh = false): ?array
     foreach ((array)wa_gowa_results($res) as $d) {
         if (is_array($d) && (string)($d['id'] ?? ($d['device_id'] ?? '')) !== '') {
             $d['id'] = (string)($d['id'] ?? $d['device_id']);
-            $out[$d['id']] = $d;
+            // Só os aparelhos deste sistema (o beta não vê nem mexe nos da produção)
+            if (wa_gowa_device_is_ours($d['id'])) {
+                $out[$d['id']] = $d;
+            }
         }
     }
     return $cache = $out;
@@ -592,8 +650,11 @@ function wa_gowa_device_ensure(string $instanceName): array
 function wa_gowa_link_device(string $instanceName, string $deviceId): void
 {
     wa_gowa_ensure_schema();
+    if ($deviceId !== '' && !wa_gowa_device_is_ours($deviceId)) {
+        throw new RuntimeException('O aparelho "' . $deviceId . '" do GOWA é do outro sistema (beta x produção) e não pode ser usado aqui.');
+    }
     db()->prepare('UPDATE whatsapp_instances SET gowa_device_id = ? WHERE instance_name = ?')
-        ->execute([$deviceId !== '' && $deviceId !== $instanceName ? $deviceId : null, $instanceName]);
+        ->execute([$deviceId !== '' && $deviceId !== wa_gowa_device_default_id($instanceName) ? $deviceId : null, $instanceName]);
 }
 
 /**
@@ -883,8 +944,21 @@ function wa_gowa_poll_states(bool $force = false): void
     }
     foreach ($rows as $r) {
         $name = (string)$r['instance_name'];
-        $did = trim((string)($r['gowa_device_id'] ?? '')) !== '' ? (string)$r['gowa_device_id'] : $name;
-        if (!isset($devices[$did]) || (function_exists('wa_instance_provider') && wa_instance_provider($name) !== 'gowa')) {
+        $did = wa_gowa_device_id($name, $r);
+        $isGowa = !function_exists('wa_instance_provider') || wa_instance_provider($name) === 'gowa';
+        if ($isGowa && !isset($devices[$did]) && wa_gowa_device_prefix() !== '') {
+            // BETA: número que ainda não tem aparelho próprio (o do banco copiado é da
+            // produção): fica desconectado até ser conectado pelo QR Code aqui
+            try {
+                db()->prepare("UPDATE whatsapp_instances SET gowa_state = 'close', gowa_checked_at = NOW() WHERE instance_name = ? AND (gowa_state IS NULL OR gowa_state <> 'close')")
+                    ->execute([$name]);
+            } catch (Throwable $e) {}
+            if ((string)($r['connection_status'] ?? '') !== 'disconnected' && function_exists('whatsapp_update_connection_status')) {
+                whatsapp_update_connection_status($name, 'disconnected');
+            }
+            continue;
+        }
+        if (!isset($devices[$did]) || !$isGowa) {
             continue; // não é do GOWA (ou é número de outra integração com o mesmo nome)
         }
         $d = $devices[$did];
@@ -935,9 +1009,9 @@ function wa_gowa_webhook_self_heal(bool $force = false): array
     }
     foreach ($rows as $r) {
         $name = (string)$r['instance_name'];
-        $did = trim((string)($r['gowa_device_id'] ?? '')) !== '' ? (string)$r['gowa_device_id'] : $name;
+        $did = wa_gowa_device_id($name, $r);
         if (!isset($devices[$did]) || (function_exists('wa_instance_provider') && wa_instance_provider($name) !== 'gowa')) {
-            continue;
+            continue; // só aparelhos deste sistema ($devices já vem filtrado)
         }
         $out['checked']++;
         $w = wa_gowa_webhook_ensure($name);

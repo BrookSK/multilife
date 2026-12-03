@@ -114,7 +114,7 @@ try {
             $fixed = 0;
             $failed = [];
             foreach (db()->query("SELECT instance_name, gowa_device_id FROM whatsapp_instances WHERE status = 'active'")->fetchAll(PDO::FETCH_ASSOC) as $row) {
-                $did = trim((string)($row['gowa_device_id'] ?? '')) !== '' ? (string)$row['gowa_device_id'] : (string)$row['instance_name'];
+                $did = wa_gowa_device_id((string)$row['instance_name'], $row);
                 if (!isset($devices[$did])) {
                     continue;
                 }
@@ -187,10 +187,12 @@ try {
                     $back('error', 'Esse aparelho não existe no GOWA.', '#numeros');
                 }
                 // Um aparelho só pode servir a um número do sistema
-                $st = db()->prepare("SELECT instance_name FROM whatsapp_instances WHERE status = 'active' AND instance_name <> ? AND (gowa_device_id = ? OR ((gowa_device_id IS NULL OR gowa_device_id = '') AND instance_name = ?)) LIMIT 1");
-                $st->execute([$instance, $dev, $dev]);
-                if ($other = $st->fetchColumn()) {
-                    $back('error', 'Esse aparelho já é do número "' . $other . '".', '#numeros');
+                $stO = db()->prepare("SELECT instance_name, gowa_device_id FROM whatsapp_instances WHERE status = 'active' AND instance_name <> ?");
+                $stO->execute([$instance]);
+                foreach ($stO->fetchAll(PDO::FETCH_ASSOC) as $o) {
+                    if (wa_gowa_device_id((string)$o['instance_name'], $o) === $dev) {
+                        $back('error', 'Esse aparelho já é do número "' . (string)$o['instance_name'] . '".', '#numeros');
+                    }
                 }
             }
             wa_gowa_link_device($instance, $dev);
@@ -199,7 +201,7 @@ try {
                 wa_gowa_webhook_ensure($instance, true);
             }
             audit_log('update', 'whatsapp_instances', null, null, ['action' => 'gowa_link_device', 'instance' => $instance, 'device' => $dev !== '' ? $dev : $instance]);
-            $back('success', '"' . $instance . '" agora usa o aparelho "' . ($dev !== '' ? $dev : $instance) . '" do GOWA.', '#numeros');
+            $back('success', '"' . $instance . '" agora usa o aparelho "' . ($dev !== '' ? $dev : wa_gowa_device_default_id($instance)) . '" do GOWA.', '#numeros');
             break;
 
         case 'create_number':
@@ -223,11 +225,14 @@ try {
             if ($dev === '' || !isset($devices[$dev])) {
                 $back('error', 'Esse aparelho não existe no GOWA.', '#numeros');
             }
-            $name = $validName($dev) ? $dev : 'gowa-' . substr(preg_replace('/[^A-Za-z0-9]/', '', $dev), 0, 40);
+            // No beta o aparelho "beta-x" vira o número "x" (o prefixo é só do GOWA)
+            $pfx = wa_gowa_device_prefix();
+            $plain = $pfx !== '' && str_starts_with($dev, $pfx) ? substr($dev, strlen($pfx)) : $dev;
+            $name = $validName($plain) ? $plain : 'gowa-' . substr(preg_replace('/[^A-Za-z0-9]/', '', $plain), 0, 40);
             if ($systemInstance($name)) {
                 $back('error', 'Já existe um número "' . $name . '" no sistema: use "Usar outro aparelho" nele.', '#numeros');
             }
-            $registerInstance($name, $dev === $name ? null : $dev);
+            $registerInstance($name, $dev === wa_gowa_device_default_id($name) ? null : $dev);
             wa_gowa_webhook_ensure($name, true);
             $s = wa_gowa_device_state($name, 8);
             if ($s['state'] === 'open') {

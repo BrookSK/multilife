@@ -66,6 +66,17 @@ if (!is_array($env) || !isset($env['event'])) {
     exit;
 }
 
+// Evento de um aparelho do OUTRO sistema (beta x produção, mesmo GOWA): não processa.
+// Acontece só enquanto o webhook desse aparelho ainda aponta para cá; o outro sistema
+// volta a apontar para ele sozinho (confere a cada 10 min).
+$evDevice = (string)($env['session_id'] ?? '');
+if ($evDevice !== '' && !wa_gowa_device_is_ours($evDevice)) {
+    wa_event_log('warn', 'webhook', 'ignorado_outro_sistema', ['instance' => $hint !== '' ? $hint : null,
+        'summary' => 'Evento do GOWA do aparelho "' . $evDevice . '", que é do outro sistema (beta x produção): ignorado aqui']);
+    http_response_code(200);
+    exit;
+}
+
 // GOWA fora de uso (nem nas conversas nem nos grupos): registra e não processa
 if (!wa_provider_in_use('gowa')) {
     wa_event_log('warn', 'webhook', 'ignorado_integracao', ['instance' => $hint !== '' ? $hint : null,

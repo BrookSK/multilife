@@ -293,7 +293,7 @@ function wa_gw_fetch_instances(string $only): array
     $byDevice = [];
     try {
         foreach (db()->query("SELECT instance_name, gowa_device_id FROM whatsapp_instances WHERE status = 'active'")->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $did = trim((string)($r['gowa_device_id'] ?? '')) !== '' ? (string)$r['gowa_device_id'] : (string)$r['instance_name'];
+            $did = wa_gowa_device_id((string)$r['instance_name'], $r);
             $byDevice[$did] = (string)$r['instance_name'];
         }
     } catch (Throwable $e) {}
@@ -341,7 +341,7 @@ function wa_gw_status_all(): array
     $out = [];
     foreach ($rows as $r) {
         $name = (string)$r['instance_name'];
-        $did = trim((string)($r['gowa_device_id'] ?? '')) !== '' ? (string)$r['gowa_device_id'] : $name;
+        $did = wa_gowa_device_id($name, $r);
         if (!isset($devices[$did])) {
             continue;
         }
