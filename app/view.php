@@ -637,6 +637,11 @@ function view_footer(): void
         echo '        const id=input.id||"";';
         echo '        const val=input.value||"";';
         echo '        if(input.type==="hidden"&&val.indexOf("@")>-1)return;';
+        // Só campos de digitar: opção (radio/checkbox), arquivo, senha, e-mail e endereço
+        // ficam como estão (ex.: settings[whatsapp.provider]="gowa" virava "" e não salvava)
+        echo '        if(["radio","checkbox","file","password","email","url","submit","button","image","reset"].indexOf((input.type||"").toLowerCase())>-1)return;';
+        // Valor com letra não é telefone (nome do número, endereço, chave...)
+        echo '        if(/[a-z]/i.test(val))return;';
         echo '        const label=input.labels&&input.labels[0]?input.labels[0].textContent.toLowerCase():"";';
         echo '        if(name.toLowerCase().includes("phone")||name.toLowerCase().includes("telefone")||';
         echo '           name.toLowerCase().includes("whatsapp")||name.toLowerCase().includes("celular")||';
