@@ -2325,6 +2325,12 @@ echo '<button onclick="syncWhatsAppGroups()" id="syncBtn" class="whatsapp-sync-b
 echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" id="syncIcon"><path d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/></svg>';
 echo 'Sincronizar';
 echo '</button>';
+// Trazer o histórico dos últimos dias do WhatsApp (whatsapp_historico.php), sem desconectar
+$histInst = trim((string)($_GET['instance'] ?? ''));
+echo '<a href="/whatsapp_historico.php' . ($histInst !== '' ? '?instance=' . rawurlencode($histInst) : '') . '" title="Traz para o chat as mensagens dos últimos dias do WhatsApp, sem desconectar" style="padding:10px 18px;background:#fff;color:#54656f;border:1px solid #d1d7db;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px;text-decoration:none;transition:all .2s">';
+echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+echo 'Histórico';
+echo '</a>';
 echo '<button onclick="openNewChatModal()" style="padding:10px 18px;background:hsl(var(--primary));color:#fff;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px;transition:background .2s">';
 echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>';
 echo 'Nova Conversa';

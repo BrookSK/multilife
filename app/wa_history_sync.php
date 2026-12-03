@@ -3,7 +3,13 @@
 declare(strict_types=1);
 
 /**
- * Trazer mensagens dos últimos dias (Configurações → WhatsApp → números → "📥 Trazer mensagens").
+ * Trazer histórico dos últimos dias (tela whatsapp_historico.php: botão "📥 Histórico" do
+ * Chat ao Vivo e "📥 Trazer histórico" na lista de números em Configurações → WhatsApp).
+ *
+ * GOWA: lê o que o GOWA guardou (histórico que o celular mandou ao parear + o que chegou
+ * depois). Quando o guardado não cobre o começo do período, pede ao celular as mensagens
+ * mais antigas (POST /chat/{jid}/history, GOWA 9.12+), espera a resposta e relê a conversa
+ * (até WA_HIST_PHONE_ROUNDS vezes).
  *
  * Lê na API do WhatsApp do número as conversas com movimento no período e grava no
  * Chat ao Vivo as mensagens que ainda não estão no sistema (chat_import_wa_record,
@@ -51,9 +57,67 @@ function wa_hist_ensure_schema(): void
             INDEX idx_status (status, updated_at),
             INDEX idx_instance (instance_name, id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        // Pedido ao celular (GOWA 9.12+): rodadas, conversas que esperam resposta e quando reler
+        $have = array_map('strval', db()->query('SHOW COLUMNS FROM wa_history_sync')->fetchAll(PDO::FETCH_COLUMN) ?: []);
+        foreach ([
+            'ask_phone' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'round' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+            'pending_json' => 'MEDIUMTEXT NULL',
+            'wait_until' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+            'phone_requests' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+            'phone_note' => 'VARCHAR(255) NULL',
+        ] as $col => $def) {
+            if (!in_array($col, $have, true)) {
+                db()->exec("ALTER TABLE wa_history_sync ADD COLUMN `$col` $def");
+            }
+        }
     } catch (Throwable $e) {
         error_log('[WA_HIST] tabela: ' . $e->getMessage());
     }
+}
+
+/** Rodadas de pedido ao celular por sincronização e quanto esperar a resposta. */
+const WA_HIST_PHONE_ROUNDS = 3;
+const WA_HIST_PHONE_COUNT = 200;
+const WA_HIST_PHONE_WAIT = 60;
+const WA_HIST_PHONE_MAX_CHATS = 80;
+
+/**
+ * GOWA: o que ele tem guardado já cobre o começo do período? (há mensagem guardada
+ * mais antiga que $sinceTs). null = não deu para conferir.
+ */
+function wa_hist_gowa_covered(string $instanceName, string $chatJid, int $sinceTs): ?bool
+{
+    $res = wa_gowa_http('GET', '/chat/' . rawurlencode($chatJid) . '/messages',
+        ['limit' => 1, 'offset' => 0, 'end_time' => gmdate('Y-m-d\TH:i:s\Z', $sinceTs)], null, wa_gowa_device_id($instanceName), 15);
+    if (!wa_gowa_ok($res)) {
+        return (int)$res['status'] === 404 ? false : null;
+    }
+    $r = (array)wa_gowa_results($res);
+    return count((array)($r['data'] ?? [])) > 0;
+}
+
+/**
+ * GOWA: pede ao celular as mensagens mais antigas da conversa (o mesmo que o
+ * WhatsApp Web faz ao rolar para cima). A resposta chega sozinha no GOWA.
+ * @return string 'ok' | 'sem_recurso' (GOWA antigo) | 'sem_ancora' | 'erro: ...'
+ */
+function wa_hist_gowa_request(string $instanceName, string $chatJid): string
+{
+    $res = wa_gowa_http('POST', '/chat/' . rawurlencode($chatJid) . '/history', [], ['count' => WA_HIST_PHONE_COUNT], wa_gowa_device_id($instanceName), 20);
+    if (wa_gowa_ok($res)) {
+        return 'ok';
+    }
+    $st = (int)$res['status'];
+    if ($st === 404 || $st === 405) {
+        // Sem resposta do GOWA em JSON = rota inexistente (GOWA anterior à 9.12);
+        // com código do GOWA = conversa que ele não conhece
+        return wa_gowa_error_code($res) === '' ? 'sem_recurso' : 'sem_ancora';
+    }
+    if ($st === 400) {
+        return 'sem_ancora';
+    }
+    return 'erro: ' . wa_gowa_error_text($res);
 }
 
 /**
@@ -70,6 +134,19 @@ function wa_hist_unsupported_reason(string $instanceName): string
         return 'A API oficial não traz o histórico antigo do celular: só as mensagens a partir da conexão.';
     }
     return 'Trazer mensagens dos últimos dias ainda não está disponível para a integração deste número (' . (function_exists('wa_provider_label') ? wa_provider_label($prov) : $prov) . ').';
+}
+
+/** WhatsApps que o usuário pode usar aqui (os mesmos que ele vê no Chat ao Vivo). */
+function wa_hist_user_instances(int $userId): array
+{
+    $names = whatsapp_user_instance_names($userId);
+    $out = [];
+    foreach (whatsapp_list_all_instances() as $r) {
+        if (in_array((string)$r['instance_name'], $names, true)) {
+            $out[(string)$r['instance_name']] = $r;
+        }
+    }
+    return $out;
 }
 
 function wa_hist_get(int $id): ?array
@@ -112,7 +189,7 @@ function wa_hist_running(string $instanceName): ?array
  * Começa uma sincronização (ou devolve a que já está rodando para o número).
  * @return array{ok:bool, id:int, error:string, reused:bool}
  */
-function wa_hist_start(string $instanceName, int $days, bool $includeGroups, int $userId): array
+function wa_hist_start(string $instanceName, int $days, bool $includeGroups, int $userId, bool $askPhone = true): array
 {
     wa_hist_ensure_schema();
     $instanceName = trim($instanceName);
@@ -132,10 +209,10 @@ function wa_hist_start(string $instanceName, int $days, bool $includeGroups, int
         $days = 7;
     }
     $now = time();
-    db()->prepare("INSERT INTO wa_history_sync (instance_name, provider, days, since_ts, include_groups, status, created_by, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, 'rodando', ?, ?, ?)")
+    db()->prepare("INSERT INTO wa_history_sync (instance_name, provider, days, since_ts, include_groups, ask_phone, status, created_by, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'rodando', ?, ?, ?)")
         ->execute([$instanceName, function_exists('wa_instance_provider') ? wa_instance_provider($instanceName) : '', $days, $now - $days * 86400,
-            $includeGroups ? 1 : 0, $userId > 0 ? $userId : null, $now, $now]);
+            $includeGroups ? 1 : 0, $askPhone ? 1 : 0, $userId > 0 ? $userId : null, $now, $now]);
     return ['ok' => true, 'id' => (int)db()->lastInsertId(), 'error' => '', 'reused' => false];
 }
 
@@ -246,8 +323,8 @@ function wa_hist_step(int $id, int $budgetSeconds = 20): ?array
     $GLOBALS['CHAT_IMPORT_HISTORY'] = true;
     try {
         $job = wa_hist_get($id) ?? $job;
-        if ($job['status'] !== 'rodando') {
-            return $job;
+        if ($job['status'] !== 'rodando' || (int)($job['wait_until'] ?? 0) > time()) {
+            return $job; // parada, ou esperando o celular mandar o histórico pedido
         }
         $inst = (string)$job['instance_name'];
         $since = (int)$job['since_ts'];
@@ -284,6 +361,18 @@ function wa_hist_step(int $id, int $budgetSeconds = 20): ?array
         $api = new WhatsAppApi((string)wa_api_base_url(), (string)wa_api_key(), $inst);
         $markRead = db()->prepare('UPDATE chat_messages SET is_read = 1 WHERE id = ?');
         $sinceIso = gmdate('Y-m-d\TH:i:s\Z', $since);
+        $round = (int)($job['round'] ?? 0);
+        $pending = json_decode((string)($job['pending_json'] ?? ''), true) ?: [];
+        $askPhone = !empty($job['ask_phone']) && $round < WA_HIST_PHONE_ROUNDS;
+        $phoneRequests = (int)($job['phone_requests'] ?? 0);
+        $phoneNote = $job['phone_note'] ?? null;
+        $phoneDisabled = false;
+        $provFor = static function (bool $group) use ($inst): string {
+            if ($group && function_exists('wa_groups_provider')) {
+                return wa_groups_provider();
+            }
+            return function_exists('wa_instance_provider') ? wa_instance_provider($inst) : '';
+        };
 
         while ($pos < count($chats) && (time() - $t0) < $budgetSeconds) {
             $chat = (array)$chats[$pos];
@@ -319,12 +408,28 @@ function wa_hist_step(int $id, int $budgetSeconds = 20): ?array
                         if ($newId > 0) {
                             $imported++;
                             $markRead->execute([$newId]);
-                        } else {
-                            $existing++;
+                        } elseif ($round === 0) {
+                            $existing++; // nas releituras a mesma mensagem não conta de novo
                         }
                     }
                     // Mais nova primeiro: página sem nada do período ou incompleta = fim da conversa
                     $next = count($recs) < WA_HIST_PAGE_SIZE || $inRange === 0 || $page >= WA_HIST_MAX_PAGES_PER_CHAT;
+
+                    // Fim da conversa: se o GOWA não tem o começo do período, pede ao celular
+                    if ($next && $askPhone && count($pending) < WA_HIST_PHONE_MAX_CHATS && $provFor(!empty($chat['group'])) === 'gowa'
+                        && wa_hist_gowa_covered($inst, $apiJid, $since) === false) {
+                        $ask = wa_hist_gowa_request($inst, $apiJid);
+                        if ($ask === 'ok') {
+                            $pending[] = $chat;
+                            $phoneRequests++;
+                        } elseif ($ask === 'sem_recurso') {
+                            $askPhone = false;
+                            $phoneDisabled = true;
+                            $phoneNote = 'O GOWA deste servidor não tem o pedido de histórico ao celular (precisa da versão 9.12 ou mais nova): veio só o que ele já tinha guardado.';
+                        } elseif ($ask !== 'sem_ancora') {
+                            $phoneNote = mb_substr('Pedido ao celular: ' . substr($ask, 6), 0, 255);
+                        }
+                    }
                 }
             } catch (Throwable $e) {
                 $failed++;
@@ -337,7 +442,16 @@ function wa_hist_step(int $id, int $budgetSeconds = 20): ?array
             } else {
                 $page++;
             }
-            $save(['chat_pos' => $pos, 'page' => $page, 'imported' => $imported, 'existing' => $existing, 'failed_chats' => $failed, 'last_error' => $lastError]);
+            $save(['chat_pos' => $pos, 'page' => $page, 'imported' => $imported, 'existing' => $existing, 'failed_chats' => $failed, 'last_error' => $lastError,
+                'pending_json' => $pending ? json_encode($pending, JSON_UNESCAPED_UNICODE) : null, 'phone_requests' => $phoneRequests,
+                'phone_note' => $phoneNote, 'ask_phone' => $phoneDisabled ? 0 : (int)!empty($job['ask_phone'])]);
+        }
+
+        if ($pos >= count($chats) && $pending) {
+            // Próxima rodada: espera o celular responder e relê só as conversas pedidas
+            $save(['chats_json' => json_encode($pending, JSON_UNESCAPED_UNICODE), 'chats_total' => count($pending), 'chat_pos' => 0, 'page' => 1,
+                'round' => $round + 1, 'pending_json' => null, 'wait_until' => time() + WA_HIST_PHONE_WAIT]);
+            return wa_hist_get($id);
         }
 
         if ($pos >= count($chats)) {
@@ -346,7 +460,8 @@ function wa_hist_step(int $id, int $budgetSeconds = 20): ?array
                 wa_event_log('info', 'processamento', 'historico_sincronizado', [
                     'instance' => $inst,
                     'summary' => 'Mensagens dos últimos ' . (int)$job['days'] . ' dia(s): ' . $imported . ' trazida(s), ' . $existing . ' já estavam no sistema, '
-                        . count($chats) . ' conversa(s)' . ($failed > 0 ? ', ' . $failed . ' com erro' : ''),
+                        . (int)$job['chats_total'] . ' conversa(s) na última rodada' . ($phoneRequests > 0 ? ', ' . $phoneRequests . ' pedido(s) ao celular' : '')
+                        . ($failed > 0 ? ', ' . $failed . ' com erro' : ''),
                 ]);
             }
             try {
@@ -402,5 +517,10 @@ function wa_hist_view(array $job): array
         'failed' => (int)$job['failed_chats'],
         'error' => (string)($job['last_error'] ?? ''),
         'days' => (int)$job['days'],
+        'round' => (int)($job['round'] ?? 0),
+        'wait' => $job['status'] === 'rodando' ? max(0, (int)($job['wait_until'] ?? 0) - time()) : 0,
+        'phone_requests' => (int)($job['phone_requests'] ?? 0),
+        'phone_note' => (string)($job['phone_note'] ?? ''),
+        'instance' => (string)$job['instance_name'],
     ];
 }
