@@ -36,8 +36,20 @@ if ($instance === '' || !isset(wa_hist_user_instances($userId)[$instance])) {
 @ignore_user_abort(true);
 
 try {
+    if ($action === 'peek') {
+        $why = wa_hist_unsupported_reason($instance);
+        if ($why !== '') {
+            $reply(['ok' => false, 'error' => $why]);
+        }
+        $p = wa_hist_peek($instance, (string)($_POST['chat'] ?? ''), 15);
+        $reply($p['ok'] ? ['ok' => true, 'peek' => $p] : ['ok' => false, 'error' => $p['error']]);
+    }
     if ($action === 'start') {
-        $r = wa_hist_start($instance, (int)($_POST['days'] ?? 7), (string)($_POST['groups'] ?? '1') === '1', $userId, (string)($_POST['phone'] ?? '1') === '1');
+        $only = trim((string)($_POST['chat'] ?? ''));
+        if ($only !== '' && !preg_match('~^[0-9]{5,25}@(s\.whatsapp\.net|g\.us|lid)$~', $only)) {
+            $reply(['ok' => false, 'error' => 'Conversa inválida.']);
+        }
+        $r = wa_hist_start($instance, (int)($_POST['days'] ?? 7), (string)($_POST['groups'] ?? '1') === '1', $userId, (string)($_POST['phone'] ?? '1') === '1', $only);
         if (!$r['ok']) {
             $reply(['ok' => false, 'error' => $r['error']]);
         }

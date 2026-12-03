@@ -149,6 +149,144 @@ function wa_hist_user_instances(int $userId): array
     return $out;
 }
 
+/**
+ * Nome do WhatsApp igual ao do Chat ao Vivo (apelido → usuários vinculados → nome técnico),
+ * com o nome técnico e o número para não confundir um com outro.
+ */
+function wa_hist_label(string $instanceName, ?array $row): string
+{
+    $row = $row ?? [];
+    $label = trim((string)($row['display_name'] ?? ''));
+    if ($label === '') {
+        $label = trim((string)($row['linked_user_names'] ?? ''));
+    }
+    if ($label === '') {
+        $label = trim((string)($row['user_name'] ?? ''));
+    }
+    $parts = [];
+    if ($label !== '' && $label !== $instanceName) {
+        $parts[] = $instanceName;
+    }
+    $num = (string)preg_replace('/\D+/', '', (string)($row['owner_number'] ?? ''));
+    if ($num !== '') {
+        $parts[] = '+' . $num;
+    }
+    return ($label !== '' ? $label : $instanceName) . ($parts ? ' (' . implode(' · ', $parts) . ')' : '');
+}
+
+/** Número ou JID digitado -> JIDs para procurar na API (variantes do 9º dígito e LIDs conhecidos). */
+function wa_hist_jid_candidates(string $input): array
+{
+    $s = trim($input);
+    if ($s === '') {
+        return [];
+    }
+    if (str_contains($s, '@g.us') || str_contains($s, '@lid')) {
+        return [$s];
+    }
+    $digits = (string)preg_replace('/\D+/', '', (string)preg_replace('/@.*$/', '', $s));
+    if ($digits === '') {
+        return [];
+    }
+    if (strlen($digits) === 10 || strlen($digits) === 11) {
+        $digits = '55' . $digits;
+    }
+    $out = [];
+    foreach (function_exists('wa_gowa_br_variants') ? wa_gowa_br_variants($digits) : [$digits] as $v) {
+        $out[] = $v . '@s.whatsapp.net';
+    }
+    foreach ($out as $pn) {
+        foreach (chat_lid_for_pn($pn) as $lid) {
+            $out[] = $lid;
+        }
+    }
+    return array_values(array_unique($out));
+}
+
+/**
+ * Conferir uma conversa: últimas mensagens que a API do WhatsApp (GOWA) tem guardadas
+ * e as que o sistema tem, para ver onde está a diferença.
+ * @return array{ok:bool, error:string, api_jid:string, conv_jid:string, api:array, system:array}
+ */
+function wa_hist_peek(string $instanceName, string $input, int $limit = 15): array
+{
+    $out = ['ok' => false, 'error' => '', 'api_jid' => '', 'conv_jid' => '', 'api' => [], 'system' => []];
+    $cands = wa_hist_jid_candidates($input);
+    if (!$cands) {
+        $out['error'] = 'Digite o número com DDD (ex.: 17 99119-0528).';
+        return $out;
+    }
+    $api = new WhatsAppApi((string)wa_api_base_url(), (string)wa_api_key(), $instanceName);
+    $firstErr = '';
+    foreach ($cands as $jid) {
+        $res = $api->request('POST', '/chat/findMessages/' . rawurlencode($instanceName), [], [
+            'where' => ['key' => ['remoteJid' => $jid]], 'page' => 1, 'offset' => $limit,
+        ], 20);
+        $code = (int)($res['status'] ?? 0);
+        if ($code < 200 || $code >= 300) {
+            $j = $res['json'] ?? null;
+            $firstErr = $firstErr !== '' ? $firstErr : 'A API do WhatsApp respondeu HTTP ' . $code
+                . (is_array($j) && !empty($j['response']['message']) ? ': ' . (is_array($j['response']['message']) ? implode(' ', $j['response']['message']) : (string)$j['response']['message']) : '');
+            continue;
+        }
+        $recs = chat_wa_records($res['json'] ?? null);
+        if (!$recs && $out['api_jid'] === '') {
+            $out['api_jid'] = $jid;
+            continue;
+        }
+        if ($recs) {
+            $out['api_jid'] = $jid;
+            $ids = [];
+            foreach ($recs as $rec) {
+                $key = (array)($rec['key'] ?? []);
+                $msg = (array)($rec['message'] ?? []);
+                $text = (string)($msg['conversation'] ?? ($msg['extendedTextMessage']['text'] ?? ''));
+                if ($text === '') {
+                    foreach (['imageMessage' => '[Imagem]', 'videoMessage' => '[Vídeo]', 'audioMessage' => '[Áudio]', 'documentMessage' => '[Documento]', 'stickerMessage' => '[Sticker]'] as $k => $ph) {
+                        if (isset($msg[$k])) {
+                            $text = (string)($msg[$k]['caption'] ?? '') ?: $ph;
+                            break;
+                        }
+                    }
+                }
+                $ids[] = (string)($key['id'] ?? '');
+                $out['api'][] = ['id' => (string)($key['id'] ?? ''), 'ts' => chat_wa_record_ts($rec), 'from_me' => !empty($key['fromMe']), 'text' => mb_substr($text, 0, 120)];
+            }
+            break;
+        }
+    }
+    if ($out['api_jid'] === '' && $firstErr !== '') {
+        $out['error'] = $firstErr;
+        return $out;
+    }
+    usort($out['api'], static fn($a, $b) => $b['ts'] <=> $a['ts']);
+    $out['conv_jid'] = wa_hist_conversation_jid($out['api_jid'] !== '' ? $out['api_jid'] : $cands[0], $instanceName);
+    $st = db()->prepare('SELECT external_message_id, message_timestamp, from_me, message_text FROM chat_messages
+                         WHERE remote_jid = ? AND (instance_name = ? OR instance_name IS NULL) ORDER BY message_timestamp DESC, id DESC LIMIT ' . max(1, $limit));
+    $st->execute([$out['conv_jid'], $instanceName]);
+    $have = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $have[(string)$r['external_message_id']] = true;
+        $out['system'][] = ['id' => (string)$r['external_message_id'], 'ts' => (int)$r['message_timestamp'], 'from_me' => (int)$r['from_me'] === 1, 'text' => mb_substr((string)$r['message_text'], 0, 120)];
+    }
+    // Mensagem da API que o sistema não tem (procura pelo id em toda a tabela)
+    $chk = db()->prepare('SELECT 1 FROM chat_messages WHERE external_message_id = ? LIMIT 1');
+    foreach ($out['api'] as &$m) {
+        if ($m['id'] === '') {
+            $m['in_system'] = false;
+            continue;
+        }
+        if (!isset($have[$m['id']])) {
+            $chk->execute([$m['id']]);
+            $have[$m['id']] = (bool)$chk->fetchColumn();
+        }
+        $m['in_system'] = $have[$m['id']];
+    }
+    unset($m);
+    $out['ok'] = true;
+    return $out;
+}
+
 function wa_hist_get(int $id): ?array
 {
     wa_hist_ensure_schema();
@@ -189,7 +327,7 @@ function wa_hist_running(string $instanceName): ?array
  * Começa uma sincronização (ou devolve a que já está rodando para o número).
  * @return array{ok:bool, id:int, error:string, reused:bool}
  */
-function wa_hist_start(string $instanceName, int $days, bool $includeGroups, int $userId, bool $askPhone = true): array
+function wa_hist_start(string $instanceName, int $days, bool $includeGroups, int $userId, bool $askPhone = true, string $onlyChatJid = ''): array
 {
     wa_hist_ensure_schema();
     $instanceName = trim($instanceName);
@@ -213,7 +351,13 @@ function wa_hist_start(string $instanceName, int $days, bool $includeGroups, int
                    VALUES (?, ?, ?, ?, ?, ?, 'rodando', ?, ?, ?)")
         ->execute([$instanceName, function_exists('wa_instance_provider') ? wa_instance_provider($instanceName) : '', $days, $now - $days * 86400,
             $includeGroups ? 1 : 0, $askPhone ? 1 : 0, $userId > 0 ? $userId : null, $now, $now]);
-    return ['ok' => true, 'id' => (int)db()->lastInsertId(), 'error' => '', 'reused' => false];
+    $newId = (int)db()->lastInsertId();
+    if ($onlyChatJid !== '') {
+        // Só uma conversa (botão "Trazer esta conversa" do Conferir): não lista as outras
+        $chat = [['jid' => $onlyChatJid, 'name' => '', 'ts' => 0, 'group' => str_ends_with($onlyChatJid, '@g.us') ? 1 : 0]];
+        db()->prepare('UPDATE wa_history_sync SET chats_json = ?, chats_total = 1 WHERE id = ?')->execute([json_encode($chat), $newId]);
+    }
+    return ['ok' => true, 'id' => $newId, 'error' => '', 'reused' => false];
 }
 
 function wa_hist_cancel(int $id): void
