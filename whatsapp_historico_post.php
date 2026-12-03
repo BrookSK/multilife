@@ -2,13 +2,13 @@
 
 declare(strict_types=1);
 
-/** Ações da tela "Trazer mensagens dos últimos dias" (JSON): start, step, cancel. */
+/** Ações da tela "Trazer histórico do WhatsApp" (JSON): start, step, cancel. */
 
 ob_start();
 require_once __DIR__ . '/app/bootstrap.php';
 
 auth_require_login();
-rbac_require_permission('admin.settings.manage');
+rbac_require_permission('chat.manage');
 
 $reply = static function (array $data): void {
     while (ob_get_level() > 0) {
@@ -23,15 +23,21 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     $reply(['ok' => false, 'error' => 'Use os botões da tela.']);
 }
 
+$userId = (int)(auth_user_id() ?? 0);
 $action = (string)($_POST['action'] ?? '');
 $instance = trim((string)($_POST['instance'] ?? ''));
 $id = (int)($_POST['id'] ?? 0);
+
+// Só os WhatsApps que o usuário vê no Chat ao Vivo
+if ($instance === '' || !isset(wa_hist_user_instances($userId)[$instance])) {
+    $reply(['ok' => false, 'error' => 'Você não tem acesso a este WhatsApp.']);
+}
 @set_time_limit(90);
 @ignore_user_abort(true);
 
 try {
     if ($action === 'start') {
-        $r = wa_hist_start($instance, (int)($_POST['days'] ?? 7), (string)($_POST['groups'] ?? '1') === '1', (int)(auth_user_id() ?? 0));
+        $r = wa_hist_start($instance, (int)($_POST['days'] ?? 7), (string)($_POST['groups'] ?? '1') === '1', $userId, (string)($_POST['phone'] ?? '1') === '1');
         if (!$r['ok']) {
             $reply(['ok' => false, 'error' => $r['error']]);
         }
