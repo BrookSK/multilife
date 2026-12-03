@@ -20,26 +20,22 @@ $userId = (int)(auth_user_id() ?? 0);
 $mine = wa_hist_user_instances($userId);
 $instance = trim((string)($_GET['instance'] ?? ''));
 if ($instance === '' || !isset($mine[$instance])) {
-    // Primeiro conectado que dá para usar; senão o primeiro que dá para usar; senão o primeiro
+    // Sem WhatsApp definido: só escolhe sozinho quando há um único possível (com
+    // vários, o usuário escolhe, para não trazer o histórico do número errado)
     $instance = '';
-    foreach ($mine as $n => $r) {
-        if (wa_hist_unsupported_reason($n) !== '') {
-            continue;
-        }
-        if ($instance === '') {
-            $instance = $n;
-        }
-        if (function_exists('whatsapp_instance_is_live') && whatsapp_instance_is_live($n)) {
-            $instance = $n;
-            break;
-        }
-    }
-    if ($instance === '' && $mine) {
+    $usable = array_values(array_filter(array_keys($mine), static fn($n) => wa_hist_unsupported_reason((string)$n) === ''));
+    if (count($usable) === 1) {
+        $instance = (string)$usable[0];
+    } elseif (count($mine) === 1) {
         $instance = (string)array_key_first($mine);
     }
 }
-$backUrl = (string)($_GET['de'] ?? '') === 'config' ? '/admin_settings.php?aba=whatsapp-instancias' : '/chat_web.php' . ($instance !== '' ? '?instance=' . rawurlencode($instance) : '');
-$why = $instance !== '' ? wa_hist_unsupported_reason($instance) : 'Nenhum WhatsApp vinculado ao seu usuário.';
+// Conversa aberta no chat (botão "Histórico"): já vem para conferir
+$chatParam = trim((string)($_GET['chat'] ?? ''));
+$peekPrefill = $chatParam === '' ? '' : (str_contains($chatParam, '@g.us') || str_contains($chatParam, '@lid') ? $chatParam : (string)preg_replace('/\D+/', '', (string)preg_replace('/@.*$/', '', $chatParam)));
+$backUrl = (string)($_GET['de'] ?? '') === 'config' ? '/admin_settings.php?aba=whatsapp-instancias'
+    : '/chat_web.php' . ($instance !== '' || $chatParam !== '' ? '?' . http_build_query(array_filter(['ci' => $instance, 'chat' => $chatParam], static fn($v) => $v !== '')) : '');
+$why = $instance !== '' ? wa_hist_unsupported_reason($instance) : ($mine ? 'Escolha acima de qual WhatsApp trazer o histórico.' : 'Nenhum WhatsApp vinculado ao seu usuário.');
 $live = $instance !== '' && function_exists('whatsapp_instance_is_live') ? whatsapp_instance_is_live($instance) : false;
 $jobs = $instance !== '' ? wa_hist_list($instance, 8) : [];
 $current = $jobs[0] ?? null;
@@ -66,6 +62,11 @@ echo '<style>
 .whLbl{display:none}
 .whCheck{display:flex !important;flex-direction:row !important;gap:8px;align-items:center;font-weight:600 !important;min-height:42px}
 .whCheck input{width:18px !important;height:18px;flex:0 0 18px;margin:0 !important}
+.whCols{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+.whCol{border:1px solid hsl(var(--border));border-radius:10px;padding:10px;min-width:0}
+.whMsg{display:grid;grid-template-columns:86px minmax(0,1fr);gap:8px;padding:5px 0;border-bottom:1px dashed hsl(var(--border));font-size:13px}
+.whMsg > div{min-width:0;overflow-wrap:anywhere}
+.whMiss{background:#fee2e2}
 @media (max-width:600px){.whItem{grid-template-columns:1fr;gap:2px}.whHead{display:none}.whLbl{display:inline;color:hsl(var(--muted-foreground))}.whRow > *{width:100%}.whRow .btn{text-align:center}}
 </style>';
 
@@ -84,16 +85,21 @@ if (!$mine) {
     echo '<div class="whMuted" style="font-size:14px">Nenhum WhatsApp vinculado ao seu usuário. Peça ao administrador para vincular em Configurações → WhatsApp.</div>';
 } else {
     echo '<form method="get" action="/whatsapp_historico.php" class="whRow" style="margin-bottom:14px">';
-    echo '<label style="flex:1 1 260px">WhatsApp<select name="instance" onchange="this.form.submit()">';
+    echo '<label style="flex:1 1 260px">De qual WhatsApp (o mesmo nome que aparece no Chat ao Vivo)<select name="instance" onchange="this.form.submit()">';
+    if ($instance === '') {
+        echo '<option value="" selected>— Escolha o WhatsApp —</option>';
+    }
     foreach ($mine as $n => $r) {
         $ok = wa_hist_unsupported_reason($n) === '';
         $isLive = function_exists('whatsapp_instance_is_live') && whatsapp_instance_is_live($n);
-        echo '<option value="' . h($n) . '"' . ($n === $instance ? ' selected' : '') . '>' . h(wa_instance_label($n, $r))
+        echo '<option value="' . h($n) . '"' . ($n === $instance ? ' selected' : '') . '>' . h(wa_hist_label($n, $r))
             . ($ok ? ($isLive ? ' · conectado' : ' · sem conexão') : ' · não disponível') . '</option>';
     }
     echo '</select></label>';
-    if ((string)($_GET['de'] ?? '') !== '') {
-        echo '<input type="hidden" name="de" value="' . h((string)$_GET['de']) . '">';
+    foreach (['de' => (string)($_GET['de'] ?? ''), 'chat' => $chatParam] as $hk => $hv) {
+        if ($hv !== '') {
+            echo '<input type="hidden" name="' . $hk . '" value="' . h($hv) . '">';
+        }
     }
     echo '<noscript><button class="btn" type="submit">Escolher</button></noscript>';
     echo '</form>';
@@ -114,6 +120,8 @@ if (!$mine) {
         if (!$live) {
             echo '<div class="whErr">Este WhatsApp está sem conexão agora. Pode tentar, mas o pedido ao celular só funciona com ele conectado.</div>';
         }
+        echo '<div class="whMuted" style="margin-top:8px">Acabou de conectar pelo QR Code? O celular manda o histórico para a conexão nova aos poucos, e pode levar alguns minutos. '
+            . 'Se faltar alguma mensagem, espere um pouco e rode de novo, ou confira a conversa abaixo.</div>';
     }
 }
 
@@ -131,6 +139,21 @@ echo '<div id="whErr" class="whErr" style="display:none"></div>';
 echo '<div id="whHint" class="whMuted" style="margin-top:8px;display:none">Pode fechar esta tela: o sistema continua sozinho (a cada minuto).</div>';
 echo '</div>';
 echo '</section>';
+
+// Conferir uma conversa: o que a API do WhatsApp tem x o que o sistema tem
+if ($instance !== '' && $why === '') {
+    echo '<section class="card col12">';
+    echo '<div style="font-weight:800;margin-bottom:4px">Conferir uma conversa</div>';
+    echo '<div class="whMuted" style="margin-bottom:10px">Mostra as últimas mensagens que este WhatsApp tem guardadas para um contato e as que estão no sistema. '
+        . 'Se a mensagem não aparece nem do lado do WhatsApp, ela não chegou a esta conexão.</div>';
+    echo '<form class="whRow" onsubmit="return whPeek(event)">';
+    echo '<label style="flex:1 1 240px">Número do contato (com DDD) ou grupo<input id="whPeekNum" value="' . h($peekPrefill) . '" placeholder="Ex.: 17 99119-0528" inputmode="tel"></label>';
+    echo '<button class="btn" type="submit" id="whPeekBtn">🔎 Conferir</button>';
+    echo '<button class="btn btnPrimary" type="button" id="whPeekImport" style="display:none" onclick="whImportOne()">📥 Trazer esta conversa</button>';
+    echo '</form>';
+    echo '<div id="whPeekOut" style="margin-top:12px"></div>';
+    echo '</section>';
+}
 
 if ($jobs) {
     echo '<section class="card col12"><div style="font-weight:800;margin-bottom:8px">Vezes anteriores</div>';
@@ -218,8 +241,63 @@ $initial = $current ? wa_hist_view($current) : null;
     if (!job || !confirm('Parar? O que já foi trazido continua no chat.')) return;
     post({action: 'cancel', id: job.id}).then(function (r) { if (r.job) show(r.job); });
   };
+  // ---- Conferir uma conversa
+  var peekJid = '';
+  function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+  function when(ts) {
+    if (!ts) return '—';
+    var d = new Date(ts * 1000), p = function (n) { return (n < 10 ? '0' : '') + n; };
+    return p(d.getDate()) + '/' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  function list(items, mark) {
+    if (!items.length) return '<div class="whMuted">Nenhuma mensagem.</div>';
+    return items.map(function (m) {
+      var miss = mark && !m.in_system;
+      return '<div class="whMsg' + (miss ? ' whMiss' : '') + '"><div>' + esc(when(m.ts)) + '</div><div><b>' + (m.from_me ? 'Enviada' : 'Recebida') + ':</b> ' + esc(m.text || '(sem texto)')
+        + (miss ? ' <span class="whTag whBad">falta no sistema</span>' : '') + '</div></div>';
+    }).join('');
+  }
+  window.whPeek = function (ev) {
+    if (ev) ev.preventDefault();
+    var n = $('whPeekNum').value.trim();
+    if (!n) return false;
+    var b = $('whPeekBtn');
+    b.disabled = true;
+    $('whPeekOut').innerHTML = '<div class="whMuted">Conferindo…</div>';
+    post({action: 'peek', chat: n}).then(function (r) {
+      b.disabled = false;
+      if (!r.ok) { $('whPeekOut').innerHTML = '<div class="whErr">' + esc(r.error || 'Não foi possível conferir.') + '</div>'; $('whPeekImport').style.display = 'none'; return; }
+      var p = r.peek;
+      peekJid = p.api_jid;
+      var missing = p.api.filter(function (m) { return !m.in_system; }).length;
+      var head = !p.api.length
+        ? '<div class="whErr" style="margin-bottom:10px">Este WhatsApp não tem nenhuma mensagem guardada com ' + esc(p.api_jid || n) + '. As mensagens dessa conversa não chegaram a esta conexão: confira se é o WhatsApp certo (o nome aparece embaixo do contato no Chat ao Vivo).</div>'
+        : (missing ? '<div class="whNote" style="margin-bottom:10px">' + missing + ' mensagem(ns) estão no WhatsApp e faltam no sistema: use "Trazer esta conversa".</div>'
+                   : '<div class="whMuted" style="margin-bottom:10px">Tudo o que o WhatsApp tem guardado já está no sistema. Se falta mensagem no celular, ela não chegou a esta conexão.</div>');
+      $('whPeekOut').innerHTML = head + '<div class="whCols"><div class="whCol"><b>No WhatsApp (o que esta conexão recebeu)</b>' + list(p.api, true)
+        + '</div><div class="whCol"><b>No sistema</b>' + list(p.system, false) + '</div></div>';
+      $('whPeekImport').style.display = p.api.length ? '' : 'none';
+    }).catch(function () { b.disabled = false; $('whPeekOut').innerHTML = '<div class="whErr">Sem resposta do servidor.</div>'; });
+    return false;
+  };
+  window.whImportOne = function () {
+    if (!peekJid) return;
+    var b = $('whPeekImport');
+    b.disabled = true;
+    post({action: 'start', days: $('whDays') ? $('whDays').value : '7', groups: '1', phone: $('whPhone') && $('whPhone').checked ? '1' : '0', chat: peekJid}).then(function (r) {
+      b.disabled = false;
+      if (!r.ok) { alert(r.error || 'Não foi possível começar.'); return; }
+      if (r.reused) alert('Já existe uma sincronização rodando para este WhatsApp: acompanhe o andamento acima.');
+      show(r.job);
+      clearTimeout(timer);
+      var waitDone = function () { if (job && job.status === 'rodando') { setTimeout(waitDone, 1500); } else { whPeek(); } };
+      loop();
+      waitDone();
+    });
+  };
   show(job);
   loop();
+  if ($('whPeekNum') && $('whPeekNum').value) whPeek();
 })();
 </script>
 <?php

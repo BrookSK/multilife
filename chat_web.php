@@ -2326,8 +2326,9 @@ echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="curren
 echo 'Sincronizar';
 echo '</button>';
 // Trazer o histórico dos últimos dias do WhatsApp (whatsapp_historico.php), sem desconectar
-$histInst = trim((string)($_GET['instance'] ?? ''));
-echo '<a href="/whatsapp_historico.php' . ($histInst !== '' ? '?instance=' . rawurlencode($histInst) : '') . '" title="Traz para o chat as mensagens dos últimos dias do WhatsApp, sem desconectar" style="padding:10px 18px;background:#fff;color:#54656f;border:1px solid #d1d7db;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px;text-decoration:none;transition:all .2s">';
+// Abre no WhatsApp da conversa aberta (senão o do filtro) e já com a conversa para conferir
+$histQs = array_filter(['instance' => $chatInstance !== '' ? $chatInstance : $instanceFilter, 'chat' => (string)($selectedChat ?? '')], static fn($v) => $v !== '');
+echo '<a href="/whatsapp_historico.php' . ($histQs ? '?' . h(http_build_query($histQs)) : '') . '" title="Traz para o chat as mensagens dos últimos dias do WhatsApp, sem desconectar" style="padding:10px 18px;background:#fff;color:#54656f;border:1px solid #d1d7db;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px;text-decoration:none;transition:all .2s">';
 echo '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 echo 'Histórico';
 echo '</a>';
