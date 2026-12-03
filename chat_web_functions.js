@@ -18,6 +18,34 @@ window.onerror = function(msg, url, line, col, error) {
   return false;
 };
 
+// DURAÇÃO DOS ÁUDIOS (início)
+// Áudio gravado no navegador (WebM) pode vir sem a duração gravada no arquivo: o
+// player mostra só "0:00" em vez de "0:00 / 0:05". Antes de tocar, o navegador é
+// levado ao fim do arquivo (aí descobre a duração) e volta ao início.
+function chatAudioFixDuration(a) {
+  if (!a || a.tagName !== 'AUDIO' || a.getAttribute('data-dur-fix') || isFinite(a.duration) || !a.paused || a.currentTime > 0) return;
+  a.setAttribute('data-dur-fix', '1');
+  var back = function () {
+    if (!isFinite(a.duration)) return;
+    a.removeEventListener('durationchange', back);
+    a.removeEventListener('timeupdate', back);
+    try { a.currentTime = 0; } catch (e) {}
+  };
+  a.addEventListener('durationchange', back);
+  a.addEventListener('timeupdate', back);
+  try { a.currentTime = 1e7; } catch (e) {}
+}
+document.addEventListener('loadedmetadata', function (e) { chatAudioFixDuration(e.target); }, true);
+function chatAudioFixAll() {
+  document.querySelectorAll('audio').forEach(function (a) { if (a.readyState >= 1) chatAudioFixDuration(a); });
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', chatAudioFixAll);
+} else {
+  chatAudioFixAll();
+}
+// DURAÇÃO DOS ÁUDIOS (fim)
+
 // Funções de modal
 function openNewChatModal() {
   const modal = document.getElementById("newChatModal");

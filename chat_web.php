@@ -3414,7 +3414,9 @@ function toggleRec(){
         .then(function(d){sending.remove();if(d.success)recShowSent();else alert("Erro: "+(d.error||"falha"));})
         .catch(function(e){sending.remove();alert("Erro: "+e.message);});
       };
-      rec.start(1000); // pedaço a cada 1 s: gravação longa não fica toda na memória de uma vez
+      // Sem fatiar em pedaços: o arquivo gravado em pedaços saía sem a duração e o player
+      // mostrava só "0:00" (30 min a 32 kbps são ~7 MB, cabe na memória sem problema)
+      rec.start();
       document.getElementById("audioRecordBtn").style.background="#dc2626";
       document.getElementById("audioRecordBtn").style.color="white";
       var old=document.getElementById("recInd");if(old)old.remove();
