@@ -78,7 +78,8 @@ try {
     switch ($action) {
         case 'save_server':
             $url = rtrim(trim((string)($_POST['base_url'] ?? '')), '/');
-            if ($url !== '' && !preg_match('#^https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?$#i', $url)) {
+            // Delimitador "~": com "#" a expressão quebrava no "#" de dentro e recusava qualquer endereço
+            if ($url !== '' && !preg_match('~^https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?$~i', $url)) {
                 $back('error', 'Endereço inválido. Exemplo: http://177.104.185.7:8084');
             }
             wa_gowa_setting_save('base_url', $url);
