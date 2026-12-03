@@ -1,0 +1,59 @@
+<?php
+
+declare(strict_types=1);
+
+/** Ações da tela "Trazer mensagens dos últimos dias" (JSON): start, step, cancel. */
+
+ob_start();
+require_once __DIR__ . '/app/bootstrap.php';
+
+auth_require_login();
+rbac_require_permission('admin.settings.manage');
+
+$reply = static function (array $data): void {
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE);
+    exit;
+};
+
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    $reply(['ok' => false, 'error' => 'Use os botões da tela.']);
+}
+
+$action = (string)($_POST['action'] ?? '');
+$instance = trim((string)($_POST['instance'] ?? ''));
+$id = (int)($_POST['id'] ?? 0);
+@set_time_limit(90);
+@ignore_user_abort(true);
+
+try {
+    if ($action === 'start') {
+        $r = wa_hist_start($instance, (int)($_POST['days'] ?? 7), (string)($_POST['groups'] ?? '1') === '1', (int)(auth_user_id() ?? 0));
+        if (!$r['ok']) {
+            $reply(['ok' => false, 'error' => $r['error']]);
+        }
+        $job = wa_hist_get($r['id']);
+        $reply(['ok' => true, 'reused' => $r['reused'], 'job' => $job ? wa_hist_view($job) : null]);
+    }
+
+    $job = wa_hist_get($id);
+    if ($job === null || (string)$job['instance_name'] !== $instance) {
+        $reply(['ok' => false, 'error' => 'Sincronização não encontrada.']);
+    }
+    if ($action === 'step') {
+        $job = wa_hist_step($id, 20) ?? $job;
+        $reply(['ok' => true, 'job' => wa_hist_view($job)]);
+    }
+    if ($action === 'cancel') {
+        wa_hist_cancel($id);
+        $reply(['ok' => true, 'job' => wa_hist_view(wa_hist_get($id) ?? $job)]);
+    }
+} catch (Throwable $e) {
+    error_log('[WA_HIST] ' . $action . ': ' . $e->getMessage());
+    $reply(['ok' => false, 'error' => 'Não foi possível concluir: ' . $e->getMessage()]);
+}
+
+$reply(['ok' => false, 'error' => 'Ação inválida.']);

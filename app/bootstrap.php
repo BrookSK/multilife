@@ -133,6 +133,7 @@ require_once __DIR__ . '/whatsapp_instances.php';
 require_once __DIR__ . '/chat_message_store.php';
 require_once __DIR__ . '/chat_media_retry.php';
 require_once __DIR__ . '/wa_test_sender.php';
+require_once __DIR__ . '/wa_history_sync.php';
 require_once __DIR__ . '/chat_format.php';
 require_once __DIR__ . '/whatsapp_webhook_config.php';
 require_once __DIR__ . '/whatsapp_health.php';
