@@ -3351,26 +3351,46 @@ if (empty($selectedChat)) {
     
     // Botão de áudio (gravação direta)
     echo '<script>
-var _rec=null,_chunks=[];
+var _rec=null,_recTimer=null,_recTick=null,_recStarting=false;
+// Limite de segurança de uma gravação: 30 min (a 32 kbps dá ~7 MB; o envio aceita até 10 MB)
+var REC_MAX_MS=30*60*1000;
+function recFmt(ms){var s=Math.floor(ms/1000);return Math.floor(s/60)+":"+("0"+(s%60)).slice(-2);}
+function recStopUi(){
+  if(_recTimer){clearTimeout(_recTimer);_recTimer=null;}
+  if(_recTick){clearInterval(_recTick);_recTick=null;}
+  var b=document.getElementById("audioRecordBtn");if(b){b.style.background="";b.style.color="";}
+  var ind=document.getElementById("recInd");if(ind)ind.remove();
+}
+// Áudio enviado: mostra na conversa sem recarregar a página (recarregar cortava
+// uma gravação nova que já tivesse começado)
+function recShowSent(){
+  if(typeof checkForNewMessages==="function"){checkForNewMessages();setTimeout(checkForNewMessages,2500);return;}
+  if(!(_rec&&_rec.state==="recording"))location.reload();
+}
 function toggleRec(){
   if(_rec&&_rec.state==="recording"){
     _rec.stop();
-    document.getElementById("audioRecordBtn").style.background="";
-    document.getElementById("audioRecordBtn").style.color="";
-    var ind=document.getElementById("recInd");if(ind)ind.remove();
+    recStopUi();
   } else {
+    if(_recStarting)return;
+    _recStarting=true;
     if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){alert("Navegador não suporta gravação");return;}
     navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
+      _recStarting=false;
       // 32 kbps (qualidade de nota de voz): o padrão do navegador (~128 kbps) deixava o
       // arquivo 4x maior e áudios de poucos segundos já passavam do limite do servidor
       var recOpts={audioBitsPerSecond:32000};
       try{if(window.MediaRecorder&&MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported("audio/webm;codecs=opus")){recOpts.mimeType="audio/webm;codecs=opus";}}catch(e){}
-      try{_rec=new MediaRecorder(stream,recOpts);}catch(e){_rec=new MediaRecorder(stream);}
-      _chunks=[];
-      _rec.ondataavailable=function(e){_chunks.push(e.data);};
-      _rec.onstop=function(){
+      var rec;
+      try{rec=new MediaRecorder(stream,recOpts);}catch(e){rec=new MediaRecorder(stream);}
+      _rec=rec;
+      // Pedaços desta gravação (cada gravação tem os seus: uma nova não mistura com a anterior)
+      var chunks=[];
+      rec.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data);};
+      rec.onstop=function(){
         stream.getTracks().forEach(function(t){t.stop();});
-        var blob=new Blob(_chunks,{type:"audio/webm"});
+        var blob=new Blob(chunks,{type:"audio/webm"});
+        if(!blob.size){return;}
         var chatId=window.chatId||new URLSearchParams(window.location.search).get("chat")||"";
         if(!chatId){alert("Selecione um chat primeiro");return;}
         // Vai como ARQUIVO (antes ia como texto base64 num campo do formulário, e o
@@ -3391,18 +3411,25 @@ function toggleRec(){
             return {success:false,error:"Não foi possível enviar o áudio ("+why+", HTTP "+r.status+"). Tente um áudio mais curto."};
           }
         });})
-        .then(function(d){sending.remove();if(d.success)location.reload();else alert("Erro: "+(d.error||"falha"));})
+        .then(function(d){sending.remove();if(d.success)recShowSent();else alert("Erro: "+(d.error||"falha"));})
         .catch(function(e){sending.remove();alert("Erro: "+e.message);});
       };
-      _rec.start();
+      rec.start(1000); // pedaço a cada 1 s: gravação longa não fica toda na memória de uma vez
       document.getElementById("audioRecordBtn").style.background="#dc2626";
       document.getElementById("audioRecordBtn").style.color="white";
+      var old=document.getElementById("recInd");if(old)old.remove();
       var ind=document.createElement("div");ind.id="recInd";
-      ind.style.cssText="position:fixed;bottom:80px;right:20px;background:#dc2626;color:white;padding:12px 20px;border-radius:24px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.3);z-index:1000";
-      ind.textContent="Gravando... (clique no mic para parar)";
+      ind.style.cssText="position:fixed;bottom:130px;right:20px;background:#dc2626;color:white;padding:12px 20px;border-radius:24px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.3);z-index:1001;cursor:pointer";
+      ind.title="Parar e enviar";
+      ind.onclick=function(){toggleRec();};
+      var t0=Date.now();
+      ind.textContent="● Gravando 0:00 · clique para parar e enviar";
       document.body.appendChild(ind);
-      setTimeout(function(){if(_rec&&_rec.state==="recording")toggleRec();},60000);
-    }).catch(function(e){alert("Erro microfone: "+e.message);});
+      _recTick=setInterval(function(){ind.textContent="● Gravando "+recFmt(Date.now()-t0)+" · clique para parar e enviar";},500);
+      // O limite vale só para ESTA gravação (antes o aviso de 60 s ficava armado e
+      // parava a gravação seguinte no meio)
+      _recTimer=setTimeout(function(){if(_rec===rec&&rec.state==="recording"){alert("Gravação chegou a 30 minutos e será enviada.");toggleRec();}},REC_MAX_MS);
+    }).catch(function(e){_recStarting=false;alert("Erro microfone: "+e.message);});
   }
 }
 </script>';
