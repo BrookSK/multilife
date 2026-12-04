@@ -777,6 +777,7 @@ document.addEventListener('DOMContentLoaded', function() {
           msgDiv.id = optimisticId;
           msgDiv.setAttribute('data-optimistic', '1');
           msgDiv.setAttribute('data-raw-text', message); // Guardar texto original para comparação
+          msgDiv.setAttribute('data-ts', String(Math.floor(Date.now() / 1000)));
           msgDiv.innerHTML = '<div class="whatsapp-message-bubble"><div class="whatsapp-message-text">' + chatFormatWa(message) + '</div><div class="whatsapp-message-time">' + new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}) + ' ✓</div></div>';
           chatArea.appendChild(msgDiv);
           chatArea.scrollTop = chatArea.scrollHeight;
@@ -1094,7 +1095,7 @@ function appendMessageToDOM(msg) {
   const messageType = msg.message_type || 'text';
   // Aviso do WhatsApp no grupo (entrou/saiu pelo link): igual ao PHP de chat_web.php
   if (messageType === 'system') {
-    container.insertAdjacentHTML('beforeend', '<div class="whatsapp-system-msg"' + (dedupKey ? ' data-msg-id="' + escapeHtml(dedupKey) + '"' : '') + (msg.id ? ' data-row-id="' + escapeHtml(String(msg.id)) + '"' : '') + '><span>' + escapeHtml(msg.message_text || '') + (timestamp ? ' · ' + escapeHtml(timestamp) : '') + '</span></div>');
+    chatInsertByTime(container, '<div class="whatsapp-system-msg"' + (dedupKey ? ' data-msg-id="' + escapeHtml(dedupKey) + '"' : '') + (msg.id ? ' data-row-id="' + escapeHtml(String(msg.id)) + '"' : '') + '><span>' + escapeHtml(msg.message_text || '') + (timestamp ? ' · ' + escapeHtml(timestamp) : '') + '</span></div>', msg.message_timestamp);
     return;
   }
   const text = msg.message_text || '';
@@ -1182,7 +1183,56 @@ function appendMessageToDOM(msg) {
   const emptyChat = container.querySelector('.whatsapp-empty-chat');
   if (emptyChat) emptyChat.remove();
   
-  container.insertAdjacentHTML('beforeend', html);
+  chatInsertByTime(container, html, msg.message_timestamp);
+}
+
+// ORDEM DA CONVERSA: a mensagem entra no lugar do horário dela, não sempre no fim.
+// Mensagem que chega atrasada (webhook lento, sincronização ao abrir a conversa,
+// enviada pelo celular) era colada no fim e, no F5, "pulava" para o horário certo lá
+// em cima: parecia que aparecia e sumia. Também cria o separador do dia quando falta.
+function chatDayKey(ts) {
+  const d = new Date(ts * 1000), p = n => (n < 10 ? '0' : '') + n;
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+}
+function chatDaySeparator(ts) {
+  const day = chatDayKey(ts);
+  const now = Math.floor(Date.now() / 1000);
+  const label = day === chatDayKey(now) ? 'Hoje' : (day === chatDayKey(now - 86400) ? 'Ontem' : day.split('-').reverse().join('/'));
+  const start = new Date(ts * 1000);
+  start.setHours(0, 0, 0, 0);
+  const el = document.createElement('div');
+  el.className = 'wa-day-sep';
+  el.setAttribute('data-day', day);
+  el.setAttribute('data-ts', String(Math.floor(start.getTime() / 1000)));
+  el.style.cssText = 'text-align:center;margin:16px 0 8px;';
+  el.innerHTML = '<span style="background:#e1f3fb;color:#54656f;font-size:12px;padding:4px 12px;border-radius:8px;font-weight:500">' + label + '</span>';
+  return el;
+}
+function chatInsertByTime(container, html, tsRaw) {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  const el = tmp.firstElementChild;
+  if (!el) return;
+  const ts = parseInt(tsRaw, 10) || 0;
+  if (ts <= 0) { container.appendChild(el); return; }
+  el.setAttribute('data-ts', String(ts));
+  const day = chatDayKey(ts);
+  const needSep = ts > 1577836800 && !container.querySelector('.wa-day-sep[data-day="' + day + '"]');
+  // Último item (mensagem ou separador) com horário menor ou igual: entra logo depois dele
+  const items = Array.prototype.filter.call(container.children, c => c.hasAttribute('data-ts'));
+  let after = null;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if ((parseInt(items[i].getAttribute('data-ts'), 10) || 0) <= ts) { after = items[i]; break; }
+  }
+  if (!items.length || after === items[items.length - 1]) {
+    // Caso normal: a mais nova vai para o fim
+    if (needSep) container.appendChild(chatDaySeparator(ts));
+    container.appendChild(el);
+    return;
+  }
+  const ref = after ? after.nextSibling : items[0];
+  if (needSep) container.insertBefore(chatDaySeparator(ts), ref);
+  container.insertBefore(el, ref);
 }
 
 // Marca como "não entregue" as bolhas que a API oficial avisou depois do envio
