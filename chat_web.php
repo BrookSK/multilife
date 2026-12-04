@@ -1035,7 +1035,7 @@ if (!empty($selectedChat) && !$chatListOnly) {
                 send_error as sendError" : '') . "
             FROM chat_messages
             WHERE remote_jid = ?" . $msgInstSql . "
-            ORDER BY message_timestamp ASC
+            ORDER BY message_timestamp ASC, id ASC
         ");
         $stmt->execute(array_merge([$selectedChat], $msgInstParams));
         $messages = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -3105,7 +3105,8 @@ if (empty($selectedChat)) {
                 }
                 
                 if ($dateLabel !== $lastDateLabel) {
-                    echo '<div style="text-align:center;margin:16px 0 8px;"><span style="background:#e1f3fb;color:#54656f;font-size:12px;padding:4px 12px;border-radius:8px;font-weight:500">' . h($dateLabel) . '</span></div>';
+                    // data-ts/data-day: a atualização automática encaixa mensagem atrasada no dia certo
+                    echo '<div class="wa-day-sep" data-day="' . h($msgDate) . '" data-ts="' . (int)strtotime($msgDate . ' 00:00:00') . '" style="text-align:center;margin:16px 0 8px;"><span style="background:#e1f3fb;color:#54656f;font-size:12px;padding:4px 12px;border-radius:8px;font-weight:500">' . h($dateLabel) . '</span></div>';
                     $lastDateLabel = $dateLabel;
                 }
             }
@@ -3128,11 +3129,12 @@ if (empty($selectedChat)) {
             // Mesma chave usada pelo polling (external_message_id ou "row-<id>") para não duplicar
             $domMsgKey = !empty($msg['externalMessageId']) ? (string)$msg['externalMessageId'] : (!empty($msg['id']) ? 'row-' . (int)$msg['id'] : '');
             // Aviso do próprio WhatsApp no grupo (entrou/saiu pelo link): centralizado, sem balão
+            $domTs = $msgTs > 0 ? ' data-ts="' . $msgTs . '"' : '';
             if ($messageType === 'system') {
-                echo '<div class="whatsapp-system-msg"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . '><span>' . h((string)$messageText) . ($timestamp !== '' ? ' · ' . h($timestamp) : '') . '</span></div>';
+                echo '<div class="whatsapp-system-msg"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . $domTs . '><span>' . h((string)$messageText) . ($timestamp !== '' ? ' · ' . h($timestamp) : '') . '</span></div>';
                 continue;
             }
-            echo '<div class="whatsapp-message ' . $messageClass . '"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . '>';
+            echo '<div class="whatsapp-message ' . $messageClass . '"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . $domTs . '>';
             echo '<div class="whatsapp-message-bubble">';
             
             // Renderizar nome do remetente em grupos (mensagens recebidas)
