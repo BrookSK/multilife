@@ -78,6 +78,12 @@ $fields = [
     'professional.docs_approved_email_subject_template' => 'Profissional - Confirmação aprovação e-mail assunto (placeholders: {name},{doc_id},{patient_ref},{sessions_count})',
     'professional.docs_approved_email_body_template' => 'Profissional - Confirmação aprovação e-mail corpo (placeholders: {name},{doc_id},{patient_ref},{sessions_count})',
     'app.public_base_url' => 'App - Base URL pública (ex: https://suaurl.com) para links enviados via WhatsApp',
+    'legal.company_name' => 'Empresa - Razão social ou nome (aparece em /privacidade, /termos, /lgpd e /exclusao-de-dados)',
+    'legal.cnpj' => 'Empresa - CNPJ',
+    'legal.address' => 'Empresa - Endereço',
+    'legal.email' => 'Empresa - E-mail de contato (privacidade)',
+    'legal.dpo_name' => 'LGPD - Nome do encarregado (DPO)',
+    'legal.dpo_email' => 'LGPD - E-mail do encarregado (vazio = e-mail de contato)',
     'app.session_lifetime_seconds' => 'Sessão expira após (segundos sem uso; mínimo 30 dias = 2592000)',
     'cron.token' => 'Token do CRON (segredo)',
 
@@ -143,6 +149,10 @@ $sections = [
     'Operacional' => [
         'icon' => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v6m0 6v6M5.64 5.64l4.24 4.24m4.24 4.24l4.24 4.24M1 12h6m6 0h6M5.64 18.36l4.24-4.24m4.24-4.24l4.24-4.24"/></svg>',
         'keys' => ['docs.reminder_days_before_due', 'finance.repasse_cycle_days', 'demands.assume_timeout_hours', 'demands.auto_archive_enabled', 'demands.auto_archive_days', 'chat.unanswered_timeout_minutes', 'demand_followup.batch_size', 'demand_followup.interval_minutes', 'demand_followup.per_message_delay_ms', 'professional.docs_expiry_notice_days', 'professional.required_doc_categories', 'professional.docs_reminder_days_before_due', 'app.session_lifetime_seconds', 'cron.token', 'app.public_base_url']
+    ],
+    'Privacidade / LGPD' => [
+        'icon' => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+        'keys' => ['legal.company_name', 'legal.cnpj', 'legal.address', 'legal.email', 'legal.dpo_name', 'legal.dpo_email']
     ],
     'E-mail Recebimento (IMAP)' => [
         'icon' => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>',
@@ -2502,6 +2512,16 @@ WAJS;
             } else {
                 echo '<label>' . h($label) . '<input name="settings[' . h($key) . ']" value="' . h($val) . '"></label>';
             }
+        }
+        if ($sectionTitle === 'Privacidade / LGPD') {
+            // Endereços públicos (sem login) para o site e para o app da Meta
+            $lgBase = function_exists('public_base_url') ? public_base_url() : '';
+            echo '<div class="helpText" style="line-height:1.7">Páginas públicas (sem login): ';
+            foreach (['/privacidade' => 'Política de Privacidade', '/termos' => 'Termos de Uso', '/lgpd' => 'LGPD', '/exclusao-de-dados' => 'Exclusão de dados'] as $lgPath => $lgName) {
+                echo '<a href="' . h($lgPath) . '" target="_blank" rel="noopener">' . h($lgName) . '</a> · ';
+            }
+            echo '<br>No app da Meta (Configurações → Básico): URL da Política de Privacidade <code>' . h($lgBase . '/privacidade') . '</code>, '
+                . 'Termos de Serviço <code>' . h($lgBase . '/termos') . '</code> e URL de solicitação de exclusão de dados <code>' . h($lgBase . '/meta_exclusao_dados.php') . '</code>.</div>';
         }
         
         echo '</div>';

@@ -29,6 +29,11 @@ AddType application/manifest+json .webmanifest
 
     # Alias amigável: /documentos-atendimento -> documentos_operadora.php (documentos da operadora, link público por token)
     RewriteRule ^documentos-atendimento/?$ /documentos_operadora.php [L,QSA]
+    # Paginas publicas legais e exclusao de dados da Meta (app/legal_pages.php)
+    RewriteRule ^politica-de-privacidade/?$ /privacidade.php [L,QSA]
+    RewriteRule ^termos-de-uso/?$ /termos.php [L,QSA]
+    RewriteRule ^exclusao-de-dados/?$ /exclusao_de_dados.php [L,QSA]
+    RewriteRule ^meta/exclusao-de-dados/?$ /meta_exclusao_dados.php [L,QSA]
 
     # Se a URL pedida não é um arquivo nem um diretório existente,
     # e existe um .php com esse nome, serve o .php internamente (sem mudar a URL).
