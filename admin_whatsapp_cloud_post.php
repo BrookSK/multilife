@@ -115,11 +115,39 @@ try {
             break;
 
         case 'save_purposes':
-            foreach (array_keys(WA_CLOUD_PURPOSES) as $purpose) {
+            $missing = [];
+            foreach (WA_CLOUD_PURPOSES as $purpose => $def) {
                 $v = trim((string)($_POST['tpl'][$purpose] ?? ''));
                 wa_cloud_setting_save('tpl.' . $purpose, preg_match('/^[a-z0-9_]+\|[A-Za-z_]{2,10}$/', $v) ? $v : '');
+                // Campo de cada variável do modelo escolhido
+                $map = [];
+                foreach ((array)($_POST['map'][$purpose] ?? []) as $var => $field) {
+                    $var = (string)$var;
+                    $field = (string)$field;
+                    if (preg_match('/^[A-Za-z0-9_]{1,60}$/', $var) && ($field === '' || isset($def['fields'][$field]))) {
+                        $map[$var] = $field;
+                        if ($field === '') {
+                            $missing[] = $def['label'] . ' {{' . $var . '}}';
+                        }
+                    }
+                }
+                wa_cloud_setting_save('tplmap.' . $purpose, $map ? (string)json_encode($map) : '');
             }
-            $back('success', 'Modelos de cada uso salvos.', '#modelos');
+            $missing ? $back('error', 'Modelos salvos, mas falta escolher o campo de: ' . implode(' · ', $missing) . '. Sem isso essa mensagem não sai fora das 24 h.', '#modelos')
+                : $back('success', 'Modelos de cada uso e as variáveis salvos.', '#modelos');
+            break;
+
+        case 'create_custom_template':
+            $purpose = (string)($_POST['purpose'] ?? '');
+            $name = strtolower(trim((string)($_POST['name'] ?? '')));
+            if (!isset(WA_CLOUD_PURPOSES[$purpose]) || !preg_match('/^[a-z0-9_]{3,100}$/', $name)) {
+                $back('error', 'Nome de modelo inválido (use letras minúsculas, números e _).', '?criar=1#modelos');
+            }
+            $r = wa_cloud_template_create_custom($purpose, (string)($_POST['text'] ?? ''), $name, (string)($_POST['category'] ?? 'UTILITY'),
+                !empty($_POST['with_button']), wa_cloud_setting('default_lang', 'pt_BR'));
+            audit_log('create', 'whatsapp_cloud_template', $name, null, ['purpose' => $purpose, 'ok' => $r['ok']]);
+            $r['ok'] ? $back('success', 'Modelo "' . $r['name'] . '" enviado para aprovação da Meta, já escolhido para "' . WA_CLOUD_PURPOSES[$purpose]['label'] . '" com os campos certos. A situação muda para "Aprovado" sozinha (ou clique em "Atualizar modelos da Meta").', '#modelos')
+                : $back('error', 'Modelo não criado: ' . $r['error'], '?criar=1#modelos');
             break;
 
         case 'create_template':

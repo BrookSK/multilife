@@ -231,38 +231,94 @@ echo '<form method="post" action="/admin_whatsapp_cloud_post.php"><input type="h
 echo '<span class="wacMuted">' . count($templates) . ' modelo(s) na conta' . ($syncedAt ? ' · atualizado em ' . h(date('d/m H:i', $syncedAt)) : '') . '</span>';
 echo '</div>';
 
+// Variáveis de cada modelo da conta e o texto (a tela monta a escolha de campos sem recarregar)
+$tplInfo = [];
+foreach ($templates as $t) {
+    $tv = wa_cloud_template_vars($t);
+    $tplInfo[$t['name'] . '|' . $t['language']] = ['vars' => $tv['all'], 'named' => $tv['named'], 'body' => wa_cloud_template_shape($t)['body'],
+        'quick' => wa_cloud_template_shape($t)['quick_replies']];
+}
+$purposeInfo = [];
 echo '<form method="post" action="/admin_whatsapp_cloud_post.php">';
 echo '<input type="hidden" name="action" value="save_purposes">';
 foreach (WA_CLOUD_PURPOSES as $purpose => $def) {
     $sel = wa_cloud_purpose_template($purpose);
     $current = $sel ? $sel['name'] . '|' . $sel['lang'] : '';
+    $savedMap = json_decode(wa_cloud_setting('tplmap.' . $purpose, ''), true);
+    $curMap = $sel && $sel['row'] !== null ? wa_cloud_template_mapping($purpose, wa_cloud_template_vars($sel['row'])) : [];
+    $purposeInfo[$purpose] = ['fields' => array_map(static fn($f) => $f[0], (array)$def['fields']), 'defaults' => array_keys((array)$def['params']),
+        'map' => $curMap + (is_array($savedMap) ? $savedMap : []), 'current' => $current, 'needs_vars' => count($def['params']) > 0,
+        'button' => $def['buttons'] ? (string)$def['buttons'][0]['text'] : ''];
     echo '<div style="border:1px solid hsl(var(--border));border-radius:12px;padding:12px;display:grid;gap:8px">';
     echo '<div style="font-weight:800">' . h($def['label']) . '</div>';
     echo '<div class="wacMuted">' . h($def['help']) . '</div>';
-    echo '<div class="wacMuted">Variáveis esperadas, nesta ordem: ' . h(implode(' · ', array_map(static fn($k, $v) => '{{' . ($k + 1) . '}} ' . $v, array_keys(array_values($def['params'])), array_values($def['params'])))) . ($def['buttons'] ? ' · botão "' . h($def['buttons'][0]['text']) . '"' : '') . '</div>';
-    echo '<select name="tpl[' . h($purpose) . ']">';
+    echo '<div class="wacMuted">Modelo padrão do sistema: ' . h(implode(' · ', array_map(static fn($k, $v) => '{{' . ($k + 1) . '}} ' . $v, array_keys(array_values($def['params'])), array_values($def['params'])))) . ($def['buttons'] ? ' · botão "' . h($def['buttons'][0]['text']) . '"' : '')
+        . '. Com outro modelo, escolha abaixo qual informação vai em cada variável.</div>';
+    echo '<select name="tpl[' . h($purpose) . ']" data-purpose="' . h($purpose) . '" onchange="wacMapRender(this.dataset.purpose)">';
     echo '<option value="">— nenhum (fora das 24 h esta mensagem não sai) —</option>';
     $found = false;
     foreach ($templates as $t) {
         $val = $t['name'] . '|' . $t['language'];
-        $shape = wa_cloud_template_shape($t);
-        $fits = $shape['body_vars'] + $shape['header_vars'] === count($def['params']);
+        $nv = count($tplInfo[$val]['vars']);
         $isSel = $val === $current;
         $found = $found || $isSel;
         echo '<option value="' . h($val) . '"' . ($isSel ? ' selected' : '') . '>' . h($t['name'] . ' (' . $t['language'] . ') · ' . $statusLabel((string)$t['status'])[0]
-            . ($fits ? '' : ' · ' . ($shape['body_vars'] + $shape['header_vars']) . ' variável(is) — não confere')) . '</option>';
+            . ' · ' . ($nv === 0 ? 'sem variáveis' : $nv . ' variável(is)')) . '</option>';
     }
     if ($current !== '' && !$found) {
         echo '<option value="' . h($current) . '" selected>' . h(str_replace('|', ' (', $current) . ') · não encontrado na conta') . '</option>';
     }
     echo '</select>';
+    echo '<div class="wacMapBox" id="wacMap_' . h($purpose) . '"></div>';
     if ($sel && $sel['row'] !== null) {
         echo '<div>' . $pill((string)$sel['row']['status']) . ($sel['row']['rejected_reason'] ? ' <span class="wacMuted">motivo: ' . h((string)$sel['row']['rejected_reason']) . '</span>' : '') . '</div>';
     }
     echo '</div>';
 }
-echo '<div class="wacRow"><button class="btn btnPrimary" type="submit">Salvar modelos escolhidos</button></div>';
+echo '<div class="wacRow"><button class="btn btnPrimary" type="submit">Salvar modelos e variáveis</button></div>';
 echo '</form>';
+?>
+<style>
+.wacMapBox{display:grid;gap:8px}
+.wacMapRow{display:grid;grid-template-columns:110px minmax(0,1fr);gap:8px;align-items:center}
+.wacMapRow code{font-weight:700}
+.wacPrev{white-space:pre-wrap;background:hsl(var(--secondary));padding:10px;border-radius:8px;font-size:13px;overflow-wrap:anywhere}
+.wacAlert{padding:8px 10px;border-radius:8px;font-size:13px;background:#fffbeb;border:1px solid #fde68a;color:#854d0e}
+@media (max-width:600px){.wacMapRow{grid-template-columns:1fr;gap:2px}}
+</style>
+<script>
+(function () {
+  var TPL = <?= json_encode($tplInfo, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+  var PUR = <?= json_encode($purposeInfo, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+  function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+  window.wacMapRender = function (purpose) {
+    var sel = document.querySelector('select[data-purpose="' + purpose + '"]');
+    var box = document.getElementById('wacMap_' + purpose);
+    var p = PUR[purpose], t = TPL[sel.value];
+    if (!box) return;
+    if (!sel.value || !t) { box.innerHTML = sel.value ? '<div class="wacAlert">Modelo não encontrado na conta: clique em "Atualizar modelos da Meta".</div>' : ''; return; }
+    var html = '';
+    if (!t.vars.length) {
+      html += '<div class="wacAlert">' + (p.needs_vars
+        ? '<strong>Este modelo não tem variáveis:</strong> o texto vai sempre igual, para todos, sem os dados de cada envio (local, especialidade...). Para mandar os dados certos, crie um modelo com campos (abaixo, em "Criar modelo com o meu texto").'
+        : 'Este modelo não tem variáveis: o texto vai sempre igual.') + '</div>';
+    } else {
+      html += '<div class="wacMuted">Qual informação vai em cada variável do modelo:</div>';
+      t.vars.forEach(function (v, i) {
+        var cur = (sel.value === p.current && p.map[v]) ? p.map[v] : (/^\d+$/.test(v) ? (p.defaults[parseInt(v, 10) - 1] || '') : (p.fields[v.toLowerCase()] ? v.toLowerCase() : ''));
+        html += '<label class="wacMapRow"><code>{{' + esc(v) + '}}</code><select name="map[' + esc(purpose) + '][' + esc(v) + ']"><option value="">— escolha —</option>';
+        Object.keys(p.fields).forEach(function (k) { html += '<option value="' + esc(k) + '"' + (k === cur ? ' selected' : '') + '>' + esc(p.fields[k]) + '</option>'; });
+        html += '</select></label>';
+      });
+    }
+    if (p.button && !t.quick) html += '<div class="wacAlert">Este modelo não tem o botão "' + esc(p.button) + '": quem receber fora das 24 h precisa reagir à mensagem para entrar na Lista de Espera.</div>';
+    html += '<div class="wacPrev">' + esc(t.body) + '</div>';
+    box.innerHTML = html;
+  };
+  Object.keys(PUR).forEach(function (k) { wacMapRender(k); });
+})();
+</script>
+<?php
 
 echo '<details style="margin-top:12px"><summary style="cursor:pointer;font-weight:700">Criar os modelos padrão do sistema na Meta</summary>';
 echo '<p class="wacHelp" style="margin-top:8px">Envia para aprovação da Meta o texto sugerido de cada uso (dá para editar o texto depois no Gerenciador do WhatsApp). Depois de aprovado, ele já fica escolhido acima.</p>';
@@ -274,6 +330,35 @@ foreach (WA_CLOUD_PURPOSES as $purpose => $def) {
     echo '<div class="wacGrid"><label>Nome do modelo<input name="name" value="' . h($def['default_name']) . '" pattern="[a-z0-9_]+" title="só letras minúsculas, números e _"></label>';
     echo '<label>Categoria<select name="category"><option value="UTILITY"' . ($def['category'] === 'UTILITY' ? ' selected' : '') . '>Utilidade</option><option value="MARKETING"' . ($def['category'] === 'MARKETING' ? ' selected' : '') . '>Marketing</option></select></label></div>';
     echo '<div style="margin-top:8px"><button class="btn" type="submit"' . ($configured && $health['ok'] ? '' : ' disabled') . '>Enviar para aprovação</button></div>';
+    echo '</form>';
+}
+echo '</details>';
+
+// Modelo com o texto da empresa: campos entre chaves viram as variáveis {{1}}, {{2}}...
+echo '<details style="margin-top:8px"' . (!empty($_GET['criar']) ? ' open' : '') . '><summary style="cursor:pointer;font-weight:700">Criar modelo com o meu texto (com os dados de cada envio)</summary>';
+echo '<p class="wacHelp" style="margin-top:8px">Escreva o texto e coloque os dados entre chaves, por exemplo <code>Local: {local}</code>. O sistema transforma cada campo numa variável da Meta, manda para aprovação e já deixa o modelo escolhido com os campos certos. '
+    . 'Regras da Meta: o texto não pode começar nem terminar com um campo, e muitos campos em pouco texto costumam ser recusados.</p>';
+foreach (WA_CLOUD_PURPOSES as $purpose => $def) {
+    $chips = implode(' ', array_map(static fn($k, $f) => '<code title="' . h($f[0]) . '">{' . h($k) . '}</code>', array_keys((array)$def['fields']), (array)$def['fields']));
+    $sample = '';
+    if ($purpose === 'captacao') {
+        $sample = "Comunicado de disponibilidade de atendimento\n\nLocal: {bairro_cidade}\nEspecialidade: {especialidade}\nFrequência: {frequencia}\nObservações: {observacao}\n\nRegistro de atendimento {codigo}.\n\nCaso tenha disponibilidade, toque em \"Tenho interesse\" para continuarmos o alinhamento.\n\nEquipe de atendimento.";
+    } elseif ($purpose === 'convite_grupo') {
+        $sample = "Olá! Você está recebendo esta mensagem por estar cadastrado(a) como profissional na MultiLife Care. O grupo {grupo} é o canal de comunicados e orientações sobre os atendimentos em que você atua. Para entrar, acesse o link a seguir: {link}. Se não reconhece este cadastro, desconsidere esta mensagem.";
+    } else {
+        $sample = "Olá! Mensagem da MultiLife Care:\n\n{texto}\n\nSe precisar, responda por aqui.";
+    }
+    echo '<form method="post" action="/admin_whatsapp_cloud_post.php" style="border:1px dashed hsl(var(--border));border-radius:12px;padding:12px;margin-bottom:10px;display:grid;gap:8px">';
+    echo '<input type="hidden" name="action" value="create_custom_template"><input type="hidden" name="purpose" value="' . h($purpose) . '">';
+    echo '<div style="font-weight:700">' . h($def['label']) . '</div>';
+    echo '<div class="wacMuted" style="line-height:1.9">Campos: ' . $chips . '</div>';
+    echo '<label>Texto<textarea name="text" rows="9" maxlength="1024">' . h($sample) . '</textarea></label>';
+    echo '<div class="wacGrid"><label>Nome do modelo<input name="name" value="' . h($def['default_name'] . '_v2') . '" pattern="[a-z0-9_]+" title="só letras minúsculas, números e _"></label>';
+    echo '<label>Categoria<select name="category"><option value="UTILITY" selected>Utilidade</option><option value="MARKETING">Marketing</option></select></label></div>';
+    if ($def['buttons']) {
+        echo '<label style="display:flex !important;flex-direction:row !important;gap:8px;align-items:center;font-weight:600"><input type="checkbox" name="with_button" value="1" checked style="width:18px !important;margin:0 !important"> Com o botão "' . h($def['buttons'][0]['text']) . '"</label>';
+    }
+    echo '<div><button class="btn" type="submit"' . ($configured && $health['ok'] ? '' : ' disabled') . '>Enviar para aprovação</button></div>';
     echo '</form>';
 }
 echo '</details>';

@@ -456,8 +456,7 @@ function wa_cg_aviso_fallback(string $text): callable
         if (!$p['ok']) {
             return $p;
         }
-        $p['rendered'] = wa_cloud_template_render((string)($p['body'] ?? ''), [$text]);
-        return $p;
+        return $p; // $p['rendered'] = texto do modelo preenchido
     };
 }
 
@@ -617,7 +616,7 @@ function wa_cg_send_template(array $row, array $body): array
             return wa_cg_error(400, (string)$p['error']);
         }
         return wa_cg_send($row, $number, ['type' => 'template', 'template' => $p['template']],
-            ['conversation' => wa_cloud_template_render((string)($p['body'] ?? ''), (array)($body['values'] ?? []))]);
+            ['conversation' => (string)($p['rendered'] ?? '')]);
     }
     $tm = is_array($body['templateMessage'] ?? null) ? $body['templateMessage'] : $body;
     $name = (string)($tm['name'] ?? '');
@@ -661,11 +660,7 @@ function wa_cg_send_buttons(array $row, array $body): array
         if (empty($ct['purpose'])) {
             return ['ok' => false, 'error' => 'Fora da janela de 24 h e sem modelo para esta mensagem.'];
         }
-        $p = wa_cloud_template_payload((string)$ct['purpose'], (array)($ct['values'] ?? []), (array)($ct['payloads'] ?? []));
-        if ($p['ok']) {
-            $p['rendered'] = wa_cloud_template_render((string)($p['body'] ?? ''), (array)($ct['values'] ?? []));
-        }
-        return $p;
+        return wa_cloud_template_payload((string)$ct['purpose'], (array)($ct['values'] ?? []), (array)($ct['payloads'] ?? []));
     };
     $individual = wa_cloud_target($number)['type'] === 'individual';
     if ($individual && !wa_cloud_window_open($instName, $number)) {
@@ -1147,11 +1142,7 @@ function wa_cg_send_invite(array $row, string $groupId, string $subject, string 
     $text = 'Olá! Você foi convidado(a) para o grupo *' . $subject . '* da MultiLife Care.' . ($note !== '' ? "\n\n" . $note : '')
         . "\n\nPara entrar, toque no link: " . $link;
     $fallback = static function () use ($subject, $link): array {
-        $p = wa_cloud_template_payload('convite_grupo', [$subject, $link]);
-        if ($p['ok']) {
-            $p['rendered'] = wa_cloud_template_render((string)($p['body'] ?? ''), [$subject, $link]);
-        }
-        return $p;
+        return wa_cloud_template_payload('convite_grupo', ['grupo' => $subject, 'link' => $link]);
     };
     $r = wa_cg_send($row, $number, ['type' => 'text', 'text' => ['body' => $text, 'preview_url' => true]], ['conversation' => $text], ['fallback' => $fallback]);
     $ok = (int)$r['status'] >= 200 && (int)$r['status'] < 300;

@@ -165,13 +165,12 @@ function demand_dispatch_direct_execute(array $c): array
     }
 
     $vars = (array)($c['vars'] ?? []);
-    $values = [
-        (string)($vars['numero'] ?? $demandId),
-        (string)($vars['titulo'] ?? ''),
-        (string)($vars['local'] ?? ''),
-        (string)($vars['especialidade'] ?? ''),
-        (string)($vars['frequencia'] ?? ''),
-    ];
+    // Campos do modelo "Captação" (WA_CLOUD_PURPOSES['captacao']['fields']): cada variável
+    // do modelo aprovado usa o campo escolhido na tela da API oficial
+    $values = ['numero' => (string)($vars['numero'] ?? $demandId), 'codigo' => ltrim($token, '#')];
+    foreach (['titulo', 'local', 'bairro_cidade', 'cidade', 'especialidade', 'frequencia', 'quadro_clinico', 'observacao', 'descricao'] as $vk) {
+        $values[$vk] = (string)($vars[$vk] ?? '');
+    }
     $payload = 'interesse:' . ltrim($token, '#');
     $api = new WhatsAppApi(null, null, $instance);
     $ins = db()->prepare("INSERT IGNORE INTO demand_dispatch_direct (dispatch_log_id, demand_id, phone, instance_name, status) VALUES (?, ?, ?, ?, 'queued')");

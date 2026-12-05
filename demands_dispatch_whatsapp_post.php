@@ -1424,6 +1424,11 @@ if ($cloudDirect) {
             'local' => $repl['{street_neighborhood_city}'] !== '' ? $repl['{street_neighborhood_city}'] : $locationLabel,
             'especialidade' => $specialty,
             'frequencia' => $freqDisplay !== '' ? $freqDisplay : 'a combinar',
+            'bairro_cidade' => $repl['{neighborhood_city}'],
+            'cidade' => trim(($city !== '' ? $city : '') . ($state !== '' ? '/' . $state : '')),
+            'quadro_clinico' => $repl['{ai_summary}'],
+            'observacao' => $repl['{captation_note}'],
+            'descricao' => $repl['{description}'],
         ],
     ]);
     if ($directResult['sent'] > 0) {

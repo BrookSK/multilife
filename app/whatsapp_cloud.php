@@ -45,6 +45,8 @@ const WA_CLOUD_PURPOSES = [
         'body' => "Olá! Mensagem da MultiLife Care:\n\n{{1}}\n\nSe precisar, responda por aqui que a nossa equipe atende.",
         'example' => ['Seu cadastro foi aprovado. Acesse o link enviado para concluir.'],
         'buttons' => [],
+        // Campos que o sistema sabe preencher (variáveis do modelo podem usar qualquer um)
+        'fields' => ['texto' => ['Texto da mensagem', 'Seu cadastro foi aprovado. Acesse o link enviado para concluir.']],
     ],
     'captacao' => [
         'label' => 'Captação (oportunidade de atendimento para o profissional)',
@@ -55,6 +57,19 @@ const WA_CLOUD_PURPOSES = [
         'body' => "Nova oportunidade de atendimento #{{1}}\n\n{{2}}\n\nLocal: {{3}}\nEspecialidade: {{4}}\nFrequência: {{5}}\n\nSe tiver interesse e disponibilidade, toque em \"Tenho interesse\". A nossa equipe entra em contato para alinhar os detalhes.",
         'example' => ['1234', 'Atendimento domiciliar de Fisioterapia', 'Rua das Flores - Centro - Campinas/SP', 'Fisioterapia', '3x por semana'],
         'buttons' => [['type' => 'QUICK_REPLY', 'text' => 'Tenho interesse']],
+        'fields' => [
+            'numero' => ['Número da captação', '20749'],
+            'codigo' => ['Código do registro (ex.: CAP20749-F47E39025E)', 'CAP20749-F47E39025E'],
+            'titulo' => ['Título', 'Atendimento de fisioterapia'],
+            'local' => ['Local (rua, bairro, cidade)', 'Rua Jardim Botânico - Jardim Botânico - Rio de Janeiro/RJ'],
+            'bairro_cidade' => ['Bairro e cidade', 'Jardim Botânico - Rio de Janeiro/RJ'],
+            'cidade' => ['Cidade/UF', 'Rio de Janeiro/RJ'],
+            'especialidade' => ['Especialidade', 'Fisioterapia'],
+            'frequencia' => ['Frequência', '2x por semana (terça e quinta-feira)'],
+            'quadro_clinico' => ['Quadro clínico (resumo)', 'Paciente de 3 anos, com hipotonia global e ausência de marcha independente.'],
+            'observacao' => ['Observações da captação', 'Atendimento domiciliar no período da manhã. Convênio Unimed.'],
+            'descricao' => ['Descrição da demanda', 'Atendimento domiciliar de fisioterapia motora.'],
+        ],
     ],
     'convite_grupo' => [
         'label' => 'Convite para grupo (link de entrada)',
@@ -65,6 +80,10 @@ const WA_CLOUD_PURPOSES = [
         'body' => "Olá! Você foi convidado(a) para o grupo {{1}} da MultiLife Care.\n\nPara entrar, toque no link: {{2}}",
         'example' => ['Fisioterapia - Campinas/SP - 1', 'https://chat.whatsapp.com/ABCDEFGHIJ'],
         'buttons' => [],
+        'fields' => [
+            'grupo' => ['Nome do grupo', 'Fisioterapia - Rio de Janeiro/RJ - Zona Sul - 4'],
+            'link' => ['Link de convite', 'https://chat.whatsapp.com/ABCDEFGHIJ'],
+        ],
     ],
 ];
 
@@ -1162,6 +1181,100 @@ function wa_cloud_flatten_param(string $value, int $max = 900): string
  * @param array $buttonPayloads payload de cada botão de resposta rápida (na ordem)
  * @return array{ok:bool, template?:array, error?:string, name?:string}
  */
+if (!function_exists('array_is_list')) {
+    // PHP < 8.1
+    function array_is_list(array $a): bool
+    {
+        return $a === [] || array_keys($a) === range(0, count($a) - 1);
+    }
+}
+
+/**
+ * Variáveis de um modelo, na ordem: posicionais ({{1}}, {{2}}...) ou nomeadas ({{local}}).
+ * @return array{named:bool, body:string[], header:string[], all:string[]}
+ */
+function wa_cloud_template_vars(array $templateRow): array
+{
+    $comps = json_decode((string)($templateRow['components'] ?? '[]'), true);
+    $out = ['named' => false, 'body' => [], 'header' => [], 'all' => []];
+    $scan = static function (string $text) use (&$out): array {
+        $found = [];
+        if (preg_match_all('/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/', $text, $m)) {
+            foreach ($m[1] as $v) {
+                if (!ctype_digit($v)) {
+                    $out['named'] = true;
+                }
+                if (!in_array($v, $found, true)) {
+                    $found[] = $v;
+                }
+            }
+        }
+        return $found;
+    };
+    foreach (is_array($comps) ? $comps : [] as $c) {
+        $type = strtoupper((string)($c['type'] ?? ''));
+        if ($type === 'BODY') {
+            $out['body'] = $scan((string)($c['text'] ?? ''));
+        } elseif ($type === 'HEADER' && strtoupper((string)($c['format'] ?? 'TEXT')) === 'TEXT') {
+            $out['header'] = $scan((string)($c['text'] ?? ''));
+        }
+    }
+    foreach (['body', 'header'] as $part) {
+        if (!$out['named'] && $out[$part]) {
+            // Posicional: {{1}}..{{n}} (a Meta exige todos, mesmo se algum número faltar no texto)
+            $max = max(array_map('intval', $out[$part]));
+            $out[$part] = array_map('strval', range(1, $max));
+        }
+    }
+    $out['all'] = array_values(array_unique(array_merge($out['header'], $out['body'])));
+    return $out;
+}
+
+/**
+ * Qual campo do sistema preenche cada variável do modelo escolhido para o uso.
+ * Salvo em Configurações → API oficial → Modelos (cloud.tplmap.<uso>). Sem escolha:
+ * {{1}}, {{2}}... seguem a ordem padrão do uso; {{nome}} usa o campo de mesmo nome.
+ * @return array<string,string> variável => campo ('' = sem campo)
+ */
+function wa_cloud_template_mapping(string $purpose, array $vars): array
+{
+    $def = WA_CLOUD_PURPOSES[$purpose] ?? null;
+    if ($def === null) {
+        return [];
+    }
+    $fields = (array)($def['fields'] ?? []);
+    $defaults = array_keys((array)$def['params']);
+    $saved = json_decode(wa_cloud_setting('tplmap.' . $purpose, ''), true);
+    $saved = is_array($saved) ? $saved : [];
+    $map = [];
+    foreach ($vars['all'] as $v) {
+        $f = (string)($saved[$v] ?? '');
+        if ($f === '' || !isset($fields[$f])) {
+            if (ctype_digit($v)) {
+                $f = $defaults[(int)$v - 1] ?? '';
+            } else {
+                $f = isset($fields[strtolower($v)]) ? strtolower($v) : '';
+            }
+        }
+        $map[$v] = $f;
+    }
+    return $map;
+}
+
+/** Valores do uso: lista na ordem padrão (como antes) ou campo => valor. */
+function wa_cloud_template_values_assoc(string $purpose, array $values): array
+{
+    if ($values === [] || !array_is_list($values)) {
+        return $values;
+    }
+    $keys = array_keys((array)(WA_CLOUD_PURPOSES[$purpose]['params'] ?? []));
+    $out = [];
+    foreach ($values as $i => $v) {
+        $out[$keys[$i] ?? ('v' . $i)] = $v;
+    }
+    return $out;
+}
+
 function wa_cloud_template_payload(string $purpose, array $values, array $buttonPayloads = []): array
 {
     $sel = wa_cloud_purpose_template($purpose);
@@ -1176,21 +1289,32 @@ function wa_cloud_template_payload(string $purpose, array $values, array $button
         return ['ok' => false, 'error' => 'O modelo "' . $sel['name'] . '" ainda não está aprovado pela Meta (situação: ' . (string)$sel['row']['status'] . ').'];
     }
     $shape = wa_cloud_template_shape($sel['row']);
-    $values = array_values($values);
-    $comps = [];
-    if ($shape['header_vars'] > 0) {
-        $hp = [];
-        for ($i = 0; $i < $shape['header_vars']; $i++) {
-            $hp[] = ['type' => 'text', 'text' => wa_cloud_flatten_param((string)($values[$i] ?? '-'), 60)];
+    $vars = wa_cloud_template_vars($sel['row']);
+    $map = wa_cloud_template_mapping($purpose, $vars);
+    $assoc = wa_cloud_template_values_assoc($purpose, $values);
+    $fieldLabels = (array)(WA_CLOUD_PURPOSES[$purpose]['fields'] ?? []);
+    $resolved = [];
+    foreach ($vars['all'] as $v) {
+        $f = $map[$v] ?? '';
+        if ($f === '') {
+            return ['ok' => false, 'error' => 'A variável {{' . $v . '}} do modelo "' . $sel['name'] . '" não tem campo escolhido. Escolha em Configurações → WhatsApp → API oficial → Modelos.'];
         }
-        $comps[] = ['type' => 'header', 'parameters' => $hp];
+        $val = trim((string)($assoc[$f] ?? ''));
+        $resolved[$v] = $val !== '' ? $val : '-';
     }
-    if ($shape['body_vars'] > 0) {
-        $bp = [];
-        for ($i = 0; $i < $shape['body_vars']; $i++) {
-            $bp[] = ['type' => 'text', 'text' => wa_cloud_flatten_param((string)($values[$i] ?? '-'))];
+    $param = static function (string $v, int $max) use ($resolved, $vars): array {
+        $p = ['type' => 'text', 'text' => wa_cloud_flatten_param($resolved[$v] ?? '-', $max)];
+        if ($vars['named']) {
+            $p['parameter_name'] = $v;
         }
-        $comps[] = ['type' => 'body', 'parameters' => $bp];
+        return $p;
+    };
+    $comps = [];
+    if ($vars['header']) {
+        $comps[] = ['type' => 'header', 'parameters' => array_map(static fn($v) => $param($v, 60), $vars['header'])];
+    }
+    if ($vars['body']) {
+        $comps[] = ['type' => 'body', 'parameters' => array_map(static fn($v) => $param($v, 900), $vars['body'])];
     }
     for ($i = 0; $i < $shape['quick_replies']; $i++) {
         if (isset($buttonPayloads[$i]) && $buttonPayloads[$i] !== '') {
@@ -1202,16 +1326,92 @@ function wa_cloud_template_payload(string $purpose, array $values, array $button
     if ($comps) {
         $tpl['components'] = $comps;
     }
-    return ['ok' => true, 'template' => $tpl, 'name' => $sel['name'], 'body' => $shape['body']];
+    return ['ok' => true, 'template' => $tpl, 'name' => $sel['name'], 'body' => $shape['body'],
+        'rendered' => wa_cloud_template_render($shape['body'], $resolved)];
 }
 
-/** Texto do modelo preenchido (para mostrar no chat o que a pessoa recebeu). */
+/**
+ * Texto do modelo preenchido (para mostrar no chat o que a pessoa recebeu).
+ * $values: variável => valor (resolvido) ou lista na ordem {{1}}, {{2}}...
+ */
 function wa_cloud_template_render(string $body, array $values): string
 {
-    $values = array_values($values);
-    return (string)preg_replace_callback('/\{\{\s*(\d+)\s*\}\}/', static function ($m) use ($values) {
-        return wa_cloud_flatten_param((string)($values[(int)$m[1] - 1] ?? '-'));
+    $list = array_is_list($values);
+    return (string)preg_replace_callback('/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/', static function ($m) use ($values, $list) {
+        $v = $list ? ($values[(int)$m[1] - 1] ?? '-') : ($values[$m[1]] ?? '-');
+        return wa_cloud_flatten_param((string)$v);
     }, $body);
+}
+
+/**
+ * Cria na Meta um modelo com o texto escrito na tela, usando os campos do sistema
+ * entre chaves simples: "Local: {local}". Cada campo vira {{1}}, {{2}}... e a escolha
+ * de campo de cada variável já fica salva para este uso.
+ * @return array{ok:bool, error:string, name:string}
+ */
+function wa_cloud_template_create_custom(string $purpose, string $text, string $name, string $category, bool $withButtons, string $lang = 'pt_BR'): array
+{
+    $def = WA_CLOUD_PURPOSES[$purpose] ?? null;
+    if ($def === null) {
+        return ['ok' => false, 'error' => 'uso desconhecido', 'name' => $name];
+    }
+    $fields = (array)$def['fields'];
+    $text = trim(str_replace("\r\n", "\n", $text));
+    if ($text === '') {
+        return ['ok' => false, 'error' => 'Escreva o texto do modelo.', 'name' => $name];
+    }
+    if (preg_match('/\{\{/', $text)) {
+        return ['ok' => false, 'error' => 'Use os campos com chaves simples, ex.: {local}. O sistema numera as variáveis sozinho.', 'name' => $name];
+    }
+    $order = [];
+    $unknown = [];
+    $body = (string)preg_replace_callback('/\{([a-z_]+)\}/', static function ($m) use (&$order, &$unknown, $fields) {
+        if (!isset($fields[$m[1]])) {
+            $unknown[] = $m[1];
+            return $m[0];
+        }
+        $pos = array_search($m[1], $order, true);
+        if ($pos === false) {
+            $order[] = $m[1];
+            $pos = count($order) - 1;
+        }
+        return '{{' . ($pos + 1) . '}}';
+    }, $text);
+    if ($unknown) {
+        return ['ok' => false, 'error' => 'Campo(s) desconhecido(s): {' . implode('}, {', array_unique($unknown)) . '}.', 'name' => $name];
+    }
+    // Regras da Meta: o texto não pode começar nem terminar com variável
+    if (preg_match('/^\{\{\d+\}\}|\{\{\d+\}\}$/', $body)) {
+        return ['ok' => false, 'error' => 'Pela regra da Meta, o texto não pode começar nem terminar com um campo: coloque uma palavra antes/depois.', 'name' => $name];
+    }
+    if (mb_strlen($body) > 1024) {
+        return ['ok' => false, 'error' => 'O texto passa de 1024 caracteres (limite da Meta).', 'name' => $name];
+    }
+    $name = strtolower((string)preg_replace('/[^a-z0-9_]/i', '_', $name));
+    $component = ['type' => 'BODY', 'text' => $body];
+    if ($order) {
+        $component['example'] = ['body_text' => [array_map(static fn($f) => (string)$fields[$f][1], $order)]];
+    }
+    $components = [$component];
+    if ($withButtons && $def['buttons']) {
+        $components[] = ['type' => 'BUTTONS', 'buttons' => $def['buttons']];
+    }
+    $res = wa_cloud_graph('POST', wa_cloud_waba_id() . '/message_templates', [], [
+        'name' => $name, 'language' => $lang, 'category' => strtoupper($category) === 'MARKETING' ? 'MARKETING' : 'UTILITY', 'components' => $components,
+    ], 20);
+    if (!wa_cloud_ok($res)) {
+        return ['ok' => false, 'error' => wa_cloud_error_text($res), 'name' => $name];
+    }
+    $map = [];
+    foreach ($order as $i => $f) {
+        $map[(string)($i + 1)] = $f;
+    }
+    try {
+        wa_cloud_setting_save('tpl.' . $purpose, $name . '|' . $lang);
+        wa_cloud_setting_save('tplmap.' . $purpose, (string)json_encode($map));
+    } catch (Throwable $e) {}
+    wa_cloud_templates_sync();
+    return ['ok' => true, 'error' => '', 'name' => $name];
 }
 
 /**
