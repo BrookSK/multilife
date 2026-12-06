@@ -1125,6 +1125,12 @@ if (count($groups) === 0) {
                 $createWhy = implode(' ', array_map(static fn($x) => is_scalar($x) ? (string)$x : (string)json_encode($x), $createWhy));
             }
             $createWhy = trim(mb_substr((string)$createWhy, 0, 200));
+            // Meta: grupos só para Conta Comercial Oficial (selo verde, OBA)
+            if (stripos($createWhy, 'only available for eligible') !== false || stripos($createWhy, 'eligibility for groups') !== false) {
+                dispatch_abort('A Meta não deixa este número criar grupos: a API de grupos só funciona para Conta Comercial Oficial (selo verde). '
+                    . 'Em Configurações → WhatsApp → API oficial → "Como a captação sai pela API oficial", escolha "Direto para cada profissional" e salve: '
+                    . 'a captação vai em conversa privada com o botão "Tenho interesse".');
+            }
             dispatch_abort('Erro ao criar grupo automaticamente (HTTP ' . $createHttpCode . ')' . ($createWhy !== '' ? ': ' . $createWhy : '') . '. Crie o grupo manualmente e tente novamente.');
         }
     } catch (Exception $e) {
