@@ -609,7 +609,11 @@ $professionalPhones = [];
 // e ninguém entra sem aceitar o convite. A captação vai para cada profissional
 // numa conversa privada (app/demand_dispatch_direct.php); o bloco de grupo
 // abaixo (achar/criar grupo, adicionar membros) não roda.
-$cloudDirect = function_exists('wa_is_cloud') && wa_is_cloud() && wa_cloud_captacao_mode() === 'direct';
+// Vale tanto com a API oficial nas conversas quanto só nos grupos (ex.: conversas no
+// GOWA e grupos/captação na API oficial). Antes só olhava as conversas: com GOWA nas
+// conversas a captação tentava CRIAR GRUPO na Meta e a Meta recusava (HTTP 400).
+$cloudDirect = function_exists('wa_cloud_captacao_mode') && wa_cloud_captacao_mode() === 'direct'
+    && ((function_exists('wa_is_cloud') && wa_is_cloud()) || (function_exists('wa_groups_provider') && wa_groups_provider() === 'cloud'));
 
 // Buscar grupo compatível: especialidade + cidade + UF (+ zona). Nunca reaproveita
 // grupo de outra cidade.
@@ -1114,7 +1118,14 @@ if (count($groups) === 0) {
             $errorMsg = substr($createResponse, 0, 500);
             error_log("[DISPATCH] Erro ao criar grupo: HTTP $createHttpCode - $errorMsg");
             error_log("[DISPATCH] Grupo tentado: '$groupName' | Instância: '$instanceName'");
-            dispatch_abort('Erro ao criar grupo automaticamente (HTTP ' . $createHttpCode . '). Crie o grupo manualmente e tente novamente.');
+            // Motivo que a API do WhatsApp deu (antes só aparecia o código HTTP)
+            $createJson = json_decode((string)$createResponse, true);
+            $createWhy = is_array($createJson) ? ($createJson['response']['message'] ?? ($createJson['error']['message'] ?? ($createJson['message'] ?? ''))) : '';
+            if (is_array($createWhy)) {
+                $createWhy = implode(' ', array_map(static fn($x) => is_scalar($x) ? (string)$x : (string)json_encode($x), $createWhy));
+            }
+            $createWhy = trim(mb_substr((string)$createWhy, 0, 200));
+            dispatch_abort('Erro ao criar grupo automaticamente (HTTP ' . $createHttpCode . ')' . ($createWhy !== '' ? ': ' . $createWhy : '') . '. Crie o grupo manualmente e tente novamente.');
         }
     } catch (Exception $e) {
         // DispatchWorkerDone é o sinal de "disparo já encerrado" (dispatch_abort
