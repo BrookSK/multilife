@@ -2276,6 +2276,7 @@ WAJS;
         echo '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px">';
         echo '<a class="btn btnPrimary" href="/admin_whatsapp_events_edit.php">+ Criar Evento</a>';
         echo '<a class="btn" href="/admin_whatsapp_teste_envio.php">⏱️ Envio de teste programado</a>';
+        echo '<a class="btn" href="/admin_captacao_automatica.php">🤖 Captação automática (teste de grupos)</a>';
         echo '</div>';
         
         if (empty($whatsappEvents)) {

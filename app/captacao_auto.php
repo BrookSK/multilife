@@ -1,0 +1,438 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Captação automática (teste em massa de grupos e reações): faz sozinho o clique em
+ * "Realizar Captação" de cada card escolhido, um por vez, com intervalos configuráveis
+ * entre uma captação e a próxima (ex.: 5, 10, 3, 2, 7 minutos).
+ *
+ * - Card com uma especialidade: uma captação. Multidisciplinar: uma captação por
+ *   especialidade (o mesmo que "Captar esta" na tela do card).
+ * - Faz as mesmas conferências do clique (card completo, profissional no local,
+ *   captação já em andamento) e enfileira com demand_dispatch_enqueue_full(), o mesmo
+ *   caminho da tela. Quem roda é o cron que já roda a cada minuto
+ *   (cron/integration_jobs_run.php → cap_auto_tick()).
+ * - Acompanhamento (admin_captacao_automatica.php): captação, grupo criado ou não,
+ *   mensagem enviada/confirmada, reações que chegaram e interesses registrados.
+ * Tabelas cap_auto_campaigns e cap_auto_items (criadas sozinhas).
+ */
+
+const CAP_AUTO_DEFAULT_INTERVALS = '5, 10, 3, 2, 7';
+const CAP_AUTO_MAX_ITEMS = 300;
+
+function cap_auto_ensure_schema(): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    try {
+        db()->exec("CREATE TABLE IF NOT EXISTS cap_auto_campaigns (
+            id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+            name VARCHAR(120) NOT NULL,
+            status VARCHAR(12) NOT NULL DEFAULT 'pausada',
+            intervals VARCHAR(255) NOT NULL,
+            interval_mode VARCHAR(12) NOT NULL DEFAULT 'sequencia',
+            interval_pos INT UNSIGNED NOT NULL DEFAULT 0,
+            title_filter VARCHAR(120) NOT NULL DEFAULT '',
+            include_multi TINYINT(1) NOT NULL DEFAULT 1,
+            user_id INT UNSIGNED NULL,
+            next_run_at INT UNSIGNED NOT NULL DEFAULT 0,
+            last_message VARCHAR(255) NULL,
+            created_at INT UNSIGNED NOT NULL,
+            started_at INT UNSIGNED NOT NULL DEFAULT 0,
+            finished_at INT UNSIGNED NOT NULL DEFAULT 0,
+            PRIMARY KEY (id),
+            INDEX idx_due (status, next_run_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        db()->exec("CREATE TABLE IF NOT EXISTS cap_auto_items (
+            id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+            campaign_id INT UNSIGNED NOT NULL,
+            position INT UNSIGNED NOT NULL,
+            demand_id BIGINT UNSIGNED NOT NULL,
+            sub_request_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+            specialty VARCHAR(120) NULL,
+            title VARCHAR(255) NULL,
+            status VARCHAR(12) NOT NULL DEFAULT 'pendente',
+            reason VARCHAR(255) NULL,
+            run_id BIGINT UNSIGNED NULL,
+            dispatch_log_id BIGINT UNSIGNED NULL,
+            started_at INT UNSIGNED NOT NULL DEFAULT 0,
+            PRIMARY KEY (id),
+            INDEX idx_campaign (campaign_id, position),
+            INDEX idx_demand (demand_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        error_log('[CAP_AUTO] tabelas: ' . $e->getMessage());
+    }
+}
+
+/** "5, 10, 3" -> [5, 10, 3] (minutos de 1 a 240). */
+function cap_auto_parse_intervals(string $raw): array
+{
+    $out = [];
+    foreach (preg_split('/[^0-9]+/', $raw) ?: [] as $p) {
+        if ($p !== '' && (int)$p >= 1 && (int)$p <= 240) {
+            $out[] = (int)$p;
+        }
+    }
+    return array_slice($out, 0, 50);
+}
+
+/**
+ * Captações possíveis dos cards (um item por card; multidisciplinar: um por especialidade).
+ * @return array<int, array{demand_id:int, sub_request_id:int, specialty:string, title:string}>
+ */
+function cap_auto_candidates(string $titleFilter, bool $includeMulti, int $max = CAP_AUTO_MAX_ITEMS): array
+{
+    $titleFilter = trim($titleFilter);
+    $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $titleFilter) . '%';
+    $st = db()->prepare("SELECT id, title, specialty, status, COALESCE(has_multiple_requests, 0) AS multi FROM demands
+                         WHERE title LIKE ? AND status IN ('aguardando_captacao', 'em_captacao') ORDER BY id ASC LIMIT 1000");
+    $st->execute([$like]);
+    $out = [];
+    $subSt = db()->prepare("SELECT id, specialty, status FROM demand_sub_requests WHERE demand_id = ? ORDER BY id ASC");
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $d) {
+        if ((int)$d['multi'] === 1) {
+            if (!$includeMulti) {
+                continue;
+            }
+            $subSt->execute([(int)$d['id']]);
+            foreach ($subSt->fetchAll(PDO::FETCH_ASSOC) as $s) {
+                if (in_array((string)$s['status'], ['em_captacao', 'concluido', 'cancelado'], true)) {
+                    continue;
+                }
+                $out[] = ['demand_id' => (int)$d['id'], 'sub_request_id' => (int)$s['id'], 'specialty' => (string)$s['specialty'], 'title' => (string)$d['title']];
+            }
+        } elseif ((string)$d['status'] === 'aguardando_captacao') {
+            $out[] = ['demand_id' => (int)$d['id'], 'sub_request_id' => 0, 'specialty' => (string)$d['specialty'], 'title' => (string)$d['title']];
+        }
+        if (count($out) >= $max) {
+            break;
+        }
+    }
+    return array_slice($out, 0, $max);
+}
+
+/**
+ * Cria a automação com a fila de captações. $start = começa já (a primeira sai no
+ * próximo minuto do cron).
+ * @return array{ok:bool, id:int, error:string, count:int}
+ */
+function cap_auto_create(array $in, int $userId): array
+{
+    cap_auto_ensure_schema();
+    $intervals = cap_auto_parse_intervals((string)($in['intervals'] ?? ''));
+    if (!$intervals) {
+        return ['ok' => false, 'id' => 0, 'error' => 'Informe pelo menos um intervalo em minutos (de 1 a 240), ex.: 5, 10, 3, 2, 7.', 'count' => 0];
+    }
+    $filter = trim((string)($in['title_filter'] ?? ''));
+    if (mb_strlen($filter) < 2) {
+        return ['ok' => false, 'id' => 0, 'error' => 'Informe o texto do título dos cards (ex.: [TESTE).', 'count' => 0];
+    }
+    $max = max(1, min(CAP_AUTO_MAX_ITEMS, (int)($in['max_items'] ?? CAP_AUTO_MAX_ITEMS)));
+    $includeMulti = !empty($in['include_multi']);
+    $items = cap_auto_candidates($filter, $includeMulti, $max);
+    if (!$items) {
+        return ['ok' => false, 'id' => 0, 'error' => 'Nenhum card "Aguardando Captação" com "' . $filter . '" no título.', 'count' => 0];
+    }
+    if (!empty($in['shuffle'])) {
+        shuffle($items);
+    }
+    $start = !empty($in['start']);
+    $now = time();
+    $name = trim((string)($in['name'] ?? ''));
+    db()->prepare("INSERT INTO cap_auto_campaigns (name, status, intervals, interval_mode, title_filter, include_multi, user_id, next_run_at, created_at, started_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        ->execute([$name !== '' ? mb_substr($name, 0, 120) : 'Captação automática ' . date('d/m H:i'), $start ? 'rodando' : 'pausada',
+            implode(', ', $intervals), (string)($in['interval_mode'] ?? '') === 'aleatorio' ? 'aleatorio' : 'sequencia',
+            mb_substr($filter, 0, 120), $includeMulti ? 1 : 0, $userId > 0 ? $userId : null, $start ? $now : 0, $now, $start ? $now : 0]);
+    $id = (int)db()->lastInsertId();
+    $ins = db()->prepare('INSERT INTO cap_auto_items (campaign_id, position, demand_id, sub_request_id, specialty, title) VALUES (?, ?, ?, ?, ?, ?)');
+    foreach ($items as $i => $it) {
+        $ins->execute([$id, $i + 1, $it['demand_id'], $it['sub_request_id'], mb_substr($it['specialty'], 0, 120), mb_substr($it['title'], 0, 255)]);
+    }
+    return ['ok' => true, 'id' => $id, 'error' => '', 'count' => count($items)];
+}
+
+function cap_auto_campaign(int $id): ?array
+{
+    cap_auto_ensure_schema();
+    $st = db()->prepare('SELECT * FROM cap_auto_campaigns WHERE id = ?');
+    $st->execute([$id]);
+    $r = $st->fetch(PDO::FETCH_ASSOC);
+    return $r ?: null;
+}
+
+function cap_auto_campaigns(int $limit = 20): array
+{
+    cap_auto_ensure_schema();
+    try {
+        return db()->query('SELECT * FROM cap_auto_campaigns ORDER BY id DESC LIMIT ' . max(1, $limit))->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {
+        return [];
+    }
+}
+
+/** pausar | retomar | parar */
+function cap_auto_set_status(int $id, string $action): void
+{
+    cap_auto_ensure_schema();
+    $c = cap_auto_campaign($id);
+    if ($c === null || in_array((string)$c['status'], ['concluida', 'parada'], true)) {
+        return;
+    }
+    if ($action === 'retomar') {
+        db()->prepare("UPDATE cap_auto_campaigns SET status = 'rodando', next_run_at = ?, started_at = IF(started_at = 0, ?, started_at) WHERE id = ?")
+            ->execute([time(), time(), $id]);
+    } elseif ($action === 'pausar') {
+        db()->prepare("UPDATE cap_auto_campaigns SET status = 'pausada' WHERE id = ?")->execute([$id]);
+    } elseif ($action === 'parar') {
+        db()->prepare("UPDATE cap_auto_campaigns SET status = 'parada', finished_at = ? WHERE id = ?")->execute([time(), $id]);
+    }
+}
+
+/** Próximo intervalo (minutos) e a nova posição na sequência. */
+function cap_auto_next_interval(array $c): array
+{
+    $list = cap_auto_parse_intervals((string)$c['intervals']) ?: [5];
+    $pos = (int)$c['interval_pos'];
+    if ((string)$c['interval_mode'] === 'aleatorio') {
+        return [$list[random_int(0, count($list) - 1)], $pos + 1];
+    }
+    return [$list[$pos % count($list)], $pos + 1];
+}
+
+/**
+ * O "clique" em Realizar Captação de um item: mesmas conferências da tela e enfileira.
+ * @return array{status:string, reason:string, run_id:int}
+ */
+function cap_auto_fire_item(array $item, int $userId): array
+{
+    $demandId = (int)$item['demand_id'];
+    $subId = (int)$item['sub_request_id'];
+    $st = db()->prepare('SELECT * FROM demands WHERE id = ?');
+    $st->execute([$demandId]);
+    $d = $st->fetch(PDO::FETCH_ASSOC);
+    if (!$d) {
+        return ['status' => 'pulado', 'reason' => 'Card não existe mais.', 'run_id' => 0];
+    }
+    if (!in_array((string)$d['status'], ['aguardando_captacao', 'em_captacao'], true) || ($subId === 0 && (string)$d['status'] !== 'aguardando_captacao')) {
+        return ['status' => 'pulado', 'reason' => 'Card não está mais aguardando captação (situação: ' . (string)$d['status'] . ').', 'run_id' => 0];
+    }
+    if (array_key_exists('is_confidential', $d) && (int)$d['is_confidential'] === 1) {
+        return ['status' => 'pulado', 'reason' => 'Captação sigilosa: não vai para grupo.', 'run_id' => 0];
+    }
+    $sub = null;
+    $check = $d;
+    if ($subId > 0) {
+        $s2 = db()->prepare('SELECT * FROM demand_sub_requests WHERE id = ? AND demand_id = ?');
+        $s2->execute([$subId, $demandId]);
+        $sub = $s2->fetch(PDO::FETCH_ASSOC) ?: null;
+        if ($sub === null) {
+            return ['status' => 'pulado', 'reason' => 'Especialidade não existe mais no card.', 'run_id' => 0];
+        }
+        if (in_array((string)$sub['status'], ['em_captacao', 'concluido', 'cancelado'], true)) {
+            return ['status' => 'pulado', 'reason' => 'Esta especialidade já está ' . (string)$sub['status'] . '.', 'run_id' => 0];
+        }
+        foreach (['specialty', 'location_city', 'location_state', 'location_street', 'location_neighborhood'] as $k) {
+            if (trim((string)($sub[$k] ?? '')) !== '') {
+                $check[$k] = $sub[$k];
+            }
+        }
+    }
+    if (function_exists('demand_missing_fields')) {
+        $miss = demand_missing_fields($check);
+        if (!empty($miss['blocking'])) {
+            return ['status' => 'pulado', 'reason' => 'Card incompleto: falta ' . implode(', ', $miss['blocking']) . '.', 'run_id' => 0];
+        }
+    }
+    $testMode = (string)admin_setting_get('feature.captacao_test_mode', '0') === '1';
+    try {
+        $pre = dispatch_precheck_professionals(dispatch_resolve_location($d, $sub), $testMode);
+        if (empty($pre['ok'])) {
+            return ['status' => 'pulado', 'reason' => mb_substr((string)($pre['message'] ?? 'Sem profissional para o local.'), 0, 250), 'run_id' => 0];
+        }
+    } catch (Throwable $e) {
+        error_log('[CAP_AUTO] precheck: ' . $e->getMessage());
+    }
+    demand_dispatch_ensure_run_columns();
+    $dup = db()->prepare("SELECT id FROM demand_dispatch_runs WHERE demand_id = ? AND COALESCE(sub_request_id, 0) = ?
+        AND group_jid = '' AND status IN ('queued','processing') AND updated_at > DATE_SUB(NOW(), INTERVAL 5 MINUTE) ORDER BY id DESC LIMIT 1");
+    $dup->execute([$demandId, $subId]);
+    if ($running = (int)($dup->fetchColumn() ?: 0)) {
+        return ['status' => 'iniciado', 'reason' => 'Já estava em andamento.', 'run_id' => $running];
+    }
+    try {
+        $runId = demand_dispatch_enqueue_full($demandId, $subId, $userId > 0 ? $userId : null, 'city');
+    } catch (Throwable $e) {
+        return ['status' => 'erro', 'reason' => mb_substr('Falha ao enfileirar: ' . $e->getMessage(), 0, 250), 'run_id' => 0];
+    }
+    return ['status' => 'iniciado', 'reason' => '', 'run_id' => $runId];
+}
+
+/** Dispara o próximo item da automação (pula os que não dá para captar). */
+function cap_auto_run_next(array $c): string
+{
+    $id = (int)$c['id'];
+    $pick = db()->prepare("SELECT * FROM cap_auto_items WHERE campaign_id = ? AND status = 'pendente' ORDER BY position ASC LIMIT 1");
+    $upd = db()->prepare('UPDATE cap_auto_items SET status = ?, reason = ?, run_id = ?, started_at = ? WHERE id = ?');
+    for ($i = 0; $i < 30; $i++) {
+        $pick->execute([$id]);
+        $item = $pick->fetch(PDO::FETCH_ASSOC);
+        if (!$item) {
+            db()->prepare("UPDATE cap_auto_campaigns SET status = 'concluida', finished_at = ?, last_message = 'Todos os cards foram captados.' WHERE id = ?")
+                ->execute([time(), $id]);
+            return 'concluida';
+        }
+        $r = cap_auto_fire_item($item, (int)($c['user_id'] ?? 0));
+        $upd->execute([$r['status'], $r['reason'] !== '' ? $r['reason'] : null, $r['run_id'] ?: null, time(), (int)$item['id']]);
+        if ($r['status'] === 'iniciado') {
+            [$min, $pos] = cap_auto_next_interval($c);
+            $msg = 'Captação #' . (int)$item['position'] . ' (' . (string)$item['specialty'] . ') iniciada; próxima em ' . $min . ' min.';
+            db()->prepare('UPDATE cap_auto_campaigns SET next_run_at = ?, interval_pos = ?, last_message = ? WHERE id = ?')
+                ->execute([time() + $min * 60, $pos, $msg, $id]);
+            return $msg;
+        }
+    }
+    db()->prepare('UPDATE cap_auto_campaigns SET next_run_at = ? WHERE id = ?')->execute([time() + 60, $id]);
+    return 'pulados';
+}
+
+/** Cron (a cada minuto): dispara as captações que chegaram na hora. */
+function cap_auto_tick(): int
+{
+    cap_auto_ensure_schema();
+    $st = db()->query("SELECT GET_LOCK('ml_cap_auto', 0)");
+    if ((int)$st->fetchColumn() !== 1) {
+        return 0;
+    }
+    $n = 0;
+    try {
+        $due = db()->prepare("SELECT * FROM cap_auto_campaigns WHERE status = 'rodando' AND next_run_at <= ? ORDER BY id ASC LIMIT 5");
+        $due->execute([time()]);
+        foreach ($due->fetchAll(PDO::FETCH_ASSOC) as $c) {
+            cap_auto_run_next($c);
+            $n++;
+        }
+    } catch (Throwable $e) {
+        error_log('[CAP_AUTO] tick: ' . $e->getMessage());
+    } finally {
+        db()->query("SELECT RELEASE_LOCK('ml_cap_auto')");
+    }
+    return $n;
+}
+
+/** Liga cada item iniciado ao registro do disparo (demand_dispatch_logs) do card. */
+function cap_auto_link_logs(int $campaignId): void
+{
+    $items = db()->prepare("SELECT id, demand_id, started_at FROM cap_auto_items WHERE campaign_id = ? AND status = 'iniciado' AND dispatch_log_id IS NULL ORDER BY position ASC");
+    $items->execute([$campaignId]);
+    $next = db()->prepare("SELECT MIN(started_at) FROM cap_auto_items WHERE demand_id = ? AND started_at > ? AND status = 'iniciado'");
+    $find = db()->prepare("SELECT dl.id FROM demand_dispatch_logs dl
+        WHERE dl.demand_id = ? AND dl.created_at >= FROM_UNIXTIME(?) AND dl.created_at < FROM_UNIXTIME(?)
+          AND NOT EXISTS (SELECT 1 FROM cap_auto_items x WHERE x.dispatch_log_id = dl.id)
+        ORDER BY dl.id ASC LIMIT 1");
+    $set = db()->prepare('UPDATE cap_auto_items SET dispatch_log_id = ? WHERE id = ?');
+    foreach ($items->fetchAll(PDO::FETCH_ASSOC) as $it) {
+        $next->execute([(int)$it['demand_id'], (int)$it['started_at']]);
+        $until = (int)($next->fetchColumn() ?: 0);
+        $find->execute([(int)$it['demand_id'], (int)$it['started_at'] - 5, $until > 0 ? $until - 1 : time() + 86400]);
+        if ($logId = (int)($find->fetchColumn() ?: 0)) {
+            $set->execute([$logId, (int)$it['id']]);
+        }
+    }
+}
+
+/**
+ * Acompanhamento: cada item com captação, grupo, mensagem e reações.
+ * @return array{items:array, totals:array}
+ */
+function cap_auto_report(int $campaignId): array
+{
+    cap_auto_ensure_schema();
+    cap_auto_link_logs($campaignId);
+    $logCols = [];
+    try {
+        $logCols = array_map('strval', db()->query('SHOW COLUMNS FROM demand_dispatch_logs')->fetchAll(PDO::FETCH_COLUMN) ?: []);
+    } catch (Throwable $e) {}
+    $has = static fn(string $c) => in_array($c, $logCols, true);
+    $sel = 'dl.id, dl.group_id, dl.dispatch_status, dl.error_message, dl.created_at'
+        . ($has('capture_token') ? ', dl.capture_token' : ", '' AS capture_token")
+        . ($has('external_message_id') ? ', dl.external_message_id' : ", '' AS external_message_id")
+        . ($has('instance_name') ? ', dl.instance_name' : ", '' AS instance_name");
+    $st = db()->prepare("SELECT i.*, r.status AS run_status, r.phase_message, r.result_message, r.total_targets, r.added_count, r.sent_count,
+            $sel, UNIX_TIMESTAMP(dl.created_at) AS log_ts,
+            g.name AS group_name, g.evolution_group_jid AS group_jid, UNIX_TIMESTAMP(g.created_at) AS group_ts
+        FROM cap_auto_items i
+        LEFT JOIN demand_dispatch_runs r ON r.id = i.run_id
+        LEFT JOIN demand_dispatch_logs dl ON dl.id = i.dispatch_log_id
+        LEFT JOIN whatsapp_groups g ON g.id = dl.group_id
+        WHERE i.campaign_id = ? ORDER BY i.position ASC");
+    $st->execute([$campaignId]);
+    $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+
+    // Reações de profissionais (as do próprio número da empresa ficam como 'me')
+    $react = db()->prepare("SELECT reactor_jid, emoji, reaction_timestamp FROM chat_reactions WHERE message_id = ? AND reactor_jid <> 'me' ORDER BY reaction_timestamp ASC");
+    $inter = db()->prepare('SELECT phone, push_name, emoji, UNIX_TIMESTAMP(reacted_at) AS ts FROM demand_interested_professionals WHERE dispatch_log_id = ? ORDER BY reacted_at ASC');
+    $conf = null;
+    try {
+        $conf = db()->prepare("SELECT 1 FROM baileys_event_log WHERE category = 'captacao' AND event = 'disparo_confirmado' AND status = ? LIMIT 1");
+    } catch (Throwable $e) {}
+    $t = ['total' => count($rows), 'pendente' => 0, 'iniciado' => 0, 'pulado' => 0, 'erro' => 0, 'ok' => 0, 'falhou' => 0, 'grupo_novo' => 0,
+        'grupo_existente' => 0, 'sem_grupo' => 0, 'enviadas' => 0, 'confirmadas' => 0, 'com_reacao' => 0, 'reacoes' => 0, 'interesses' => 0, 'divergencias' => 0];
+    foreach ($rows as &$r) {
+        $t[(string)$r['status']] = ($t[(string)$r['status']] ?? 0) + 1;
+        $r['reactions'] = [];
+        $r['interests'] = [];
+        $r['confirmed'] = false;
+        $runSt = (string)($r['run_status'] ?? '');
+        if (in_array($runSt, ['completed', 'completed_with_errors'], true)) {
+            $t['ok']++;
+        } elseif ($runSt === 'failed') {
+            $t['falhou']++;
+        }
+        if (!empty($r['group_id'])) {
+            $r['group_new'] = (int)$r['group_ts'] >= (int)$r['started_at'] - 10;
+            $t[$r['group_new'] ? 'grupo_novo' : 'grupo_existente']++;
+        } elseif ($runSt === 'failed') {
+            $t['sem_grupo']++;
+        }
+        if ((string)($r['dispatch_status'] ?? '') === 'sent') {
+            $t['enviadas']++;
+        }
+        if ($conf && (string)($r['capture_token'] ?? '') !== '') {
+            try {
+                $conf->execute([(string)$r['capture_token']]);
+                $r['confirmed'] = (bool)$conf->fetchColumn();
+            } catch (Throwable $e) {}
+            if ($r['confirmed']) {
+                $t['confirmadas']++;
+            }
+        }
+        if ((string)($r['external_message_id'] ?? '') !== '') {
+            $react->execute([(string)$r['external_message_id']]);
+            $r['reactions'] = $react->fetchAll(PDO::FETCH_ASSOC);
+        }
+        if (!empty($r['dispatch_log_id'])) {
+            $inter->execute([(int)$r['dispatch_log_id']]);
+            $r['interests'] = $inter->fetchAll(PDO::FETCH_ASSOC);
+        }
+        $nr = count($r['reactions']);
+        $ni = count($r['interests']);
+        $t['reacoes'] += $nr;
+        $t['interesses'] += $ni;
+        if ($nr > 0 || $ni > 0) {
+            $t['com_reacao']++;
+        }
+        // Reação que chegou e não virou interesse na Lista de Espera
+        $r['divergent'] = $nr > $ni;
+        if ($r['divergent']) {
+            $t['divergencias']++;
+        }
+    }
+    unset($r);
+    return ['items' => $rows, 'totals' => $t];
+}

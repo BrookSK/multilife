@@ -29,6 +29,11 @@ if ($onlyJobId <= 0 && function_exists('wa_service_keepalive')) {
 if ($onlyJobId <= 0 && function_exists('wa_test_tick')) {
     try { wa_test_tick(40); } catch (Throwable $e) { error_log('[CRON] envio de teste: ' . $e->getMessage()); }
 }
+// Captação automática (teste de grupos em massa): "Realizar Captação" na hora marcada.
+// Fica antes da leitura da fila: a captação enfileirada já roda nesta mesma passagem.
+if ($onlyJobId <= 0 && function_exists('cap_auto_tick')) {
+    try { cap_auto_tick(); } catch (Throwable $e) { error_log('[CRON] captação automática: ' . $e->getMessage()); }
+}
 // Trazer mensagens dos últimos dias: continua o que a tela começou (se ela foi fechada)
 if ($onlyJobId <= 0 && function_exists('wa_hist_tick')) {
     try { wa_hist_tick(25); } catch (Throwable $e) { error_log('[CRON] trazer mensagens: ' . $e->getMessage()); }

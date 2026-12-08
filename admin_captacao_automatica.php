@@ -1,0 +1,267 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Captação automática (teste de grupos em massa) e acompanhamento:
+ * cada card captado, grupo criado ou não, mensagem enviada/confirmada e reações.
+ * Regras em app/captacao_auto.php.
+ */
+
+require_once __DIR__ . '/app/bootstrap.php';
+
+auth_require_login();
+rbac_require_permission('admin.settings.manage');
+
+cap_auto_ensure_schema();
+$campaigns = cap_auto_campaigns(20);
+$selId = (int)($_GET['id'] ?? 0);
+if ($selId <= 0 && $campaigns && !isset($_GET['novo'])) {
+    $selId = (int)$campaigns[0]['id'];
+}
+$camp = $selId > 0 ? cap_auto_campaign($selId) : null;
+$report = $camp ? cap_auto_report((int)$camp['id']) : null;
+$showForm = $camp === null || isset($_GET['novo']);
+$preview = $showForm ? cap_auto_candidates((string)($_GET['filtro'] ?? '[TESTE'), true, CAP_AUTO_MAX_ITEMS) : [];
+
+$fmt = static fn(int $ts): string => $ts > 0 ? (date('d/m') === date('d/m', $ts) ? date('H:i:s', $ts) : date('d/m H:i', $ts)) : '—';
+$num = static fn(string $jid): string => (string)preg_replace('/[:@].*$/', '', $jid);
+$campStatus = ['rodando' => ['Rodando', 'caWait'], 'pausada' => ['Pausada', 'caGray'], 'concluida' => ['Concluída', 'caOk'], 'parada' => ['Parada', 'caBad']];
+
+view_header('Captação automática');
+
+echo '<style>
+.caMuted{font-size:13px;color:hsl(var(--muted-foreground));line-height:1.5}
+.caRow{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.caGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.caTag{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;white-space:nowrap}
+.caOk{background:#dcfce7;color:#166534}.caBad{background:#fee2e2;color:#991b1b}.caWait{background:#fef9c3;color:#854d0e}.caGray{background:#f1f5f9;color:#475569}.caBlue{background:#dbeafe;color:#1e40af}
+.caNums{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.caNum{border:1px solid hsl(var(--border));border-radius:10px;padding:10px}
+.caNum b{display:block;font-size:22px;line-height:1.1}
+.caNum span{font-size:12px;color:hsl(var(--muted-foreground))}
+.caCheck{display:flex !important;flex-direction:row !important;gap:8px;align-items:center;font-weight:600 !important}
+.caCheck input{width:18px !important;height:18px;flex:0 0 18px;margin:0 !important}
+.caTable{width:100%;border-collapse:collapse;font-size:13px}
+.caTable th{text-align:left;font-size:12px;color:hsl(var(--muted-foreground));padding:8px 6px;border-bottom:1px solid hsl(var(--border));white-space:nowrap}
+.caTable td{padding:8px 6px;border-bottom:1px solid hsl(var(--border));vertical-align:top;overflow-wrap:anywhere}
+.caTable td.caPos{white-space:nowrap;overflow-wrap:normal}
+.caSmall{font-size:12px;color:hsl(var(--muted-foreground));margin-top:2px;overflow-wrap:anywhere}
+.caWarn{background:#fee2e2}
+.caForms form{margin:0}
+@media (max-width:760px){
+  .caTable thead{display:none}
+  .caTable,.caTable tbody,.caTable tr,.caTable td{display:block;width:100%}
+  .caTable tr{border:1px solid hsl(var(--border));border-radius:10px;margin-bottom:10px;padding:6px}
+  .caTable td{border:none;padding:4px 6px}
+  .caTable td[data-l]::before{content:attr(data-l) ": ";font-weight:700;color:hsl(var(--muted-foreground));font-size:12px}
+}
+</style>';
+
+echo '<div class="grid">';
+echo '<section class="card col12"><div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-end">';
+echo '<div style="min-width:0"><div style="font-size:22px;font-weight:900">Captação automática (teste de grupos)</div>';
+echo '<div class="caMuted" style="max-width:820px;margin-top:6px">Faz sozinho o clique em <strong>Realizar Captação</strong> de cada card, um de cada vez, esperando os minutos que você escolher entre uma e outra. '
+    . 'Card com várias especialidades vira uma captação por especialidade, igual ao "Captar esta". Abaixo você acompanha cada captação: se criou o grupo, se a mensagem chegou e as reações. '
+    . 'Quem dispara é o cron que roda a cada minuto, então a tela pode ficar fechada.</div></div>';
+echo '<div class="caRow"><a class="btn" href="/demands_list.php">← Captação</a>';
+if (!$showForm) {
+    echo '<a class="btn btnPrimary" href="/admin_captacao_automatica.php?novo=1">+ Nova automação</a>';
+}
+echo '</div></div></section>';
+
+// ---------- Nova automação ----------
+if ($showForm) {
+    $filtro = (string)($_GET['filtro'] ?? '[TESTE');
+    $multi = count(array_filter($preview, static fn($p) => $p['sub_request_id'] > 0));
+    $cards = count(array_unique(array_column($preview, 'demand_id')));
+    echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Nova automação</div>';
+    echo '<form method="post" action="/admin_captacao_automatica_post.php" style="display:grid;gap:14px"><input type="hidden" name="action" value="create">';
+    echo '<div class="caGrid">';
+    echo '<label>Cards com este texto no título<input name="title_filter" value="' . h($filtro) . '" required>'
+        . '<span class="helpText">Só cards "Aguardando Captação". Agora: ' . $cards . ' card(s), ' . count($preview) . ' captação(ões) (' . $multi . ' de multidisciplinares). '
+        . '<a href="?novo=1&filtro=' . h(rawurlencode($filtro)) . '" onclick="this.href=\'?novo=1&filtro=\'+encodeURIComponent(this.closest(\'form\').title_filter.value)">Contar de novo</a></span></label>';
+    echo '<label>Minutos entre uma captação e a próxima<input name="intervals" value="' . h(CAP_AUTO_DEFAULT_INTERVALS) . '" required>'
+        . '<span class="helpText">Separados por vírgula, de 1 a 240. Ex.: 5, 10, 3, 2, 7.</span></label>';
+    echo '<label>Usar os intervalos<select name="interval_mode"><option value="sequencia">Na ordem (5, 10, 3, 2, 7, 5, 10...)</option><option value="aleatorio">Sorteando um da lista a cada vez</option></select></label>';
+    echo '<label>Máximo de captações<input type="number" name="max_items" min="1" max="' . CAP_AUTO_MAX_ITEMS . '" value="' . CAP_AUTO_MAX_ITEMS . '"></label>';
+    echo '<label>Nome (opcional)<input name="name" maxlength="120" placeholder="Ex.: Teste GOWA grupos 07/12"></label>';
+    echo '</div>';
+    echo '<div class="caRow">';
+    echo '<label class="caCheck"><input type="checkbox" name="include_multi" value="1" checked> Incluir multidisciplinares (uma por especialidade)</label>';
+    echo '<label class="caCheck"><input type="checkbox" name="shuffle" value="1"> Misturar a ordem dos cards</label>';
+    echo '<label class="caCheck"><input type="checkbox" name="start" value="1" checked> Começar agora</label>';
+    echo '</div>';
+    echo '<div class="caMuted">A captação usa o WhatsApp vinculado ao seu usuário (o mesmo do clique na tela) e segue as regras normais: grupo por especialidade + cidade + zona, criado na primeira vez e reaproveitado depois.</div>';
+    echo '<div class="caRow"><button class="btn btnPrimary" type="submit"' . ($preview ? '' : ' disabled') . '>Criar automação</button>';
+    if ($campaigns) {
+        echo '<a class="btn" href="/admin_captacao_automatica.php">Cancelar</a>';
+    }
+    echo '</div></form></section>';
+}
+
+// ---------- Acompanhamento ----------
+if ($camp && $report) {
+    $t = $report['totals'];
+    [$csTxt, $csCls] = $campStatus[(string)$camp['status']] ?? [(string)$camp['status'], 'caGray'];
+    echo '<section class="card col12">';
+    echo '<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">';
+    echo '<div style="min-width:0"><div style="font-weight:800;font-size:17px">' . h((string)$camp['name']) . ' <span class="caTag ' . $csCls . '">' . h($csTxt) . '</span></div>';
+    echo '<div class="caMuted">Cards com "' . h((string)$camp['title_filter']) . '" · intervalos ' . h((string)$camp['intervals']) . ' min ('
+        . ((string)$camp['interval_mode'] === 'aleatorio' ? 'sorteados' : 'na ordem') . ')';
+    if ((string)$camp['status'] === 'rodando') {
+        $left = (int)$camp['next_run_at'] - time();
+        echo ' · próxima captação ' . ($left > 0 ? 'em ' . (int)ceil($left / 60) . ' min (' . h(date('H:i', (int)$camp['next_run_at'])) . ')' : 'no próximo minuto');
+    }
+    echo '</div>';
+    if (!empty($camp['last_message'])) {
+        echo '<div class="caSmall">' . h((string)$camp['last_message']) . '</div>';
+    }
+    echo '</div>';
+    echo '<div class="caRow caForms">';
+    $btn = static function (string $action, string $label, string $cls = '', string $confirm = '') use ($camp): void {
+        echo '<form method="post" action="/admin_captacao_automatica_post.php"' . ($confirm !== '' ? ' onsubmit="return confirm(\'' . h($confirm) . '\')"' : '') . '>'
+            . '<input type="hidden" name="action" value="' . h($action) . '"><input type="hidden" name="id" value="' . (int)$camp['id'] . '">'
+            . '<button class="btn ' . $cls . '" type="submit">' . h($label) . '</button></form>';
+    };
+    if ((string)$camp['status'] === 'rodando') {
+        $btn('pausar', '⏸ Pausar');
+        $btn('agora', '▶ Captar o próximo agora', 'btnPrimary');
+    } elseif ((string)$camp['status'] === 'pausada') {
+        $btn('retomar', '▶ Começar / retomar', 'btnPrimary');
+    }
+    if (in_array((string)$camp['status'], ['rodando', 'pausada'], true)) {
+        $btn('parar', '⏹ Encerrar', '', 'Encerrar esta automação? As captações já feitas continuam.');
+    }
+    echo '<span class="caCheck" style="font-size:13px;white-space:nowrap"><input type="checkbox" id="caAuto" checked><label for="caAuto" style="display:inline;margin:0;font-size:13px;font-weight:600;cursor:pointer">Atualizar sozinho</label></span>';
+    echo '</div></div>';
+
+    echo '<div class="caNums" style="margin-top:14px">';
+    foreach ([
+        [$t['total'], 'captações na fila'], [$t['pendente'], 'esperando a vez'], [$t['iniciado'], 'disparadas'],
+        [$t['ok'], 'captações concluídas'], [$t['falhou'], 'captações com erro'], [$t['pulado'], 'puladas'],
+        [$t['grupo_novo'], 'grupos criados agora'], [$t['grupo_existente'], 'em grupo que já existia'], [$t['sem_grupo'], 'sem grupo (erro)'],
+        [$t['enviadas'], 'mensagens enviadas'], [$t['confirmadas'], 'confirmadas pelo WhatsApp'], [$t['com_reacao'], 'com reação'],
+        [$t['reacoes'], 'reações que chegaram'], [$t['interesses'], 'interesses na Lista de Espera'], [$t['divergencias'], 'reação sem interesse'],
+    ] as [$v, $l]) {
+        $warn = ($l === 'reação sem interesse' || $l === 'captações com erro' || $l === 'sem grupo (erro)') && $v > 0;
+        echo '<div class="caNum"' . ($warn ? ' style="border-color:#fca5a5;background:#fff1f2"' : '') . '><b>' . (int)$v . '</b><span>' . h($l) . '</span></div>';
+    }
+    echo '</div>';
+    echo '<div class="caMuted" style="margin-top:8px">"Reações que chegaram" = reações gravadas no chat. "Interesses na Lista de Espera" = as que o sistema reconheceu como interesse na captação. '
+        . 'Se uma reação chegou e não virou interesse, a linha fica vermelha.</div>';
+    echo '</section>';
+
+    echo '<section class="card col12"><div style="overflow-x:auto"><table class="caTable"><thead><tr>'
+        . '<th>#</th><th>Card</th><th>Captação</th><th>Grupo</th><th>Mensagem</th><th>Reações</th></tr></thead><tbody>';
+    foreach ($report['items'] as $it) {
+        $runSt = (string)($it['run_status'] ?? '');
+        $nr = count($it['reactions']);
+        $ni = count($it['interests']);
+        echo '<tr' . (!empty($it['divergent']) ? ' class="caWarn"' : '') . '>';
+        echo '<td class="caPos" data-l="#">' . (int)$it['position'] . '</td>';
+        echo '<td data-l="Card"><a href="/demands_view.php?id=' . (int)$it['demand_id'] . '" target="_blank">#' . (int)$it['demand_id'] . '</a> ' . h(mb_strimwidth((string)$it['title'], 0, 70, '…'))
+            . '<div class="caSmall">' . h((string)$it['specialty']) . ($it['sub_request_id'] ? ' (multidisciplinar)' : '') . '</div></td>';
+        // Captação
+        echo '<td data-l="Captação">';
+        if ((string)$it['status'] === 'pendente') {
+            echo '<span class="caTag caGray">Esperando a vez</span>';
+        } elseif ((string)$it['status'] === 'pulado') {
+            echo '<span class="caTag caGray">Pulada</span><div class="caSmall">' . h((string)$it['reason']) . '</div>';
+        } elseif ((string)$it['status'] === 'erro') {
+            echo '<span class="caTag caBad">Erro</span><div class="caSmall">' . h((string)$it['reason']) . '</div>';
+        } else {
+            $map = ['completed' => ['Concluída', 'caOk'], 'completed_with_errors' => ['Concluída com erros', 'caWait'], 'failed' => ['Erro', 'caBad'],
+                'queued' => ['Na fila', 'caBlue'], 'processing' => ['Rodando', 'caWait']];
+            [$rt, $rc] = $map[$runSt] ?? ['Disparada', 'caBlue'];
+            echo '<span class="caTag ' . $rc . '">' . h($rt) . '</span><div class="caSmall">' . h($fmt((int)$it['started_at']))
+                . ((string)($it['result_message'] ?? $it['phase_message'] ?? '') !== '' ? ' · ' . h(mb_strimwidth((string)($it['result_message'] ?: $it['phase_message']), 0, 220, '…')) : '') . '</div>';
+        }
+        echo '</td>';
+        // Grupo
+        echo '<td data-l="Grupo">';
+        if (!empty($it['group_id'])) {
+            echo '<span class="caTag ' . (!empty($it['group_new']) ? 'caOk' : 'caBlue') . '">' . (!empty($it['group_new']) ? 'Criado agora' : 'Já existia') . '</span>'
+                . '<div class="caSmall">' . h((string)$it['group_name']) . '</div>';
+        } elseif ($runSt === 'failed') {
+            echo '<span class="caTag caBad">Não criou</span>';
+        } elseif ((string)$it['status'] === 'iniciado') {
+            echo '<span class="caTag caGray">Aguardando</span>';
+        } else {
+            echo '—';
+        }
+        echo '</td>';
+        // Mensagem
+        echo '<td data-l="Mensagem">';
+        $ds = (string)($it['dispatch_status'] ?? '');
+        if ($ds === 'sent') {
+            echo '<span class="caTag caOk">Enviada</span> ' . (!empty($it['confirmed']) ? '<span class="caTag caOk">Confirmada pelo WhatsApp</span>' : '<span class="caTag caGray">Sem confirmação</span>')
+                . '<div class="caSmall">' . h($fmt((int)($it['log_ts'] ?? 0))) . ((string)($it['instance_name'] ?? '') !== '' ? ' · por ' . h((string)$it['instance_name']) : '') . '</div>';
+        } elseif ($ds === 'error') {
+            echo '<span class="caTag caBad">Não chegou</span><div class="caSmall">' . h((string)($it['error_message'] ?? '')) . '</div>';
+        } elseif ($ds === 'queued') {
+            echo '<span class="caTag caWait">Enviando</span>';
+        } else {
+            echo '—';
+        }
+        echo '</td>';
+        // Reações
+        echo '<td data-l="Reações">';
+        if ($nr === 0 && $ni === 0) {
+            echo $ds === 'sent' ? '<span class="caMuted">Nenhuma ainda</span>' : '—';
+        } else {
+            echo '<span class="caTag ' . ($nr > $ni ? 'caBad' : 'caOk') . '">' . $nr . ' chegaram · ' . $ni . ' na Lista de Espera</span>';
+            // Nome de quem reagiu (pelo interesse registrado), comparando os 8 últimos dígitos
+            $names = [];
+            foreach ($it['interests'] as $in) {
+                $names['k' . substr($num((string)$in['phone']), -8)] = trim((string)($in['push_name'] ?? ''));
+            }
+            foreach ($it['reactions'] as $re) {
+                $n = $num((string)$re['reactor_jid']);
+                $k = 'k' . substr($n, -8);
+                $ok = array_key_exists($k, $names);
+                echo '<div class="caSmall">' . h((string)$re['emoji']) . ' ' . h(($names[$k] ?? '') !== '' ? $names[$k] . ' (' . $n . ')' : $n) . ' · ' . h($fmt((int)$re['reaction_timestamp']))
+                    . ($ok ? '' : ' <strong style="color:#b91c1c">· não virou interesse</strong>') . '</div>';
+            }
+            foreach ($it['interests'] as $in) {
+                $n = $num((string)$in['phone']);
+                $seen = false;
+                foreach ($it['reactions'] as $re) {
+                    if (substr($num((string)$re['reactor_jid']), -8) === substr($n, -8)) {
+                        $seen = true;
+                        break;
+                    }
+                }
+                if (!$seen) {
+                    echo '<div class="caSmall">' . h((string)($in['emoji'] ?? '')) . ' ' . h(trim((string)($in['push_name'] ?? '')) ?: $n) . ' · ' . h($fmt((int)$in['ts'])) . ' (interesse)</div>';
+                }
+            }
+        }
+        echo '</td>';
+        echo '</tr>';
+    }
+    echo '</tbody></table></div></section>';
+}
+
+// ---------- Automações anteriores ----------
+if (count($campaigns) > 1 || ($campaigns && $showForm)) {
+    echo '<section class="card col12"><div style="font-weight:800;margin-bottom:8px">Automações</div><div class="caRow">';
+    foreach ($campaigns as $c) {
+        [$st, $cls] = $campStatus[(string)$c['status']] ?? [(string)$c['status'], 'caGray'];
+        echo '<a class="btn" style="font-size:13px" href="/admin_captacao_automatica.php?id=' . (int)$c['id'] . '">' . h((string)$c['name']) . ' <span class="caTag ' . $cls . '">' . h($st) . '</span></a>';
+    }
+    echo '</div></section>';
+}
+echo '</div>';
+?>
+<script>
+(function () {
+  var box = document.getElementById('caAuto');
+  if (!box) return;
+  try { box.checked = localStorage.getItem('caAuto') !== '0'; } catch (e) {}
+  box.addEventListener('change', function () { try { localStorage.setItem('caAuto', box.checked ? '1' : '0'); } catch (e) {} });
+  setInterval(function () { if (box.checked && !document.hidden) location.reload(); }, 20000);
+})();
+</script>
+<?php
+view_footer();
