@@ -586,38 +586,14 @@ try {
         error_log('[PRE_ADMISSAO_APPROVE] Erro ao disparar evento: ' . $evtErr->getMessage());
     }
     
-    // Enviar mensagem de finalização no grupo de captação (por especialidade)
+    // Profissional escolhido sai da Lista de Espera (fica 'selected') e a CAPTAÇÃO
+    // FINALIZADA vai para os grupos DESTA especialidade, pelo número dono de cada grupo
+    // (captação feita pela extensão do WhatsApp vira tarefa da extensão).
     try {
-        $specialty = $assignment['specialty'] ?? '';
-        if ($specialty !== '') {
-            // Buscar grupo(s) onde essa captação foi disparada
-            $grpStmt = db()->prepare("
-                SELECT DISTINCT wg.evolution_group_jid, wg.name
-                FROM demand_dispatch_logs ddl
-                INNER JOIN whatsapp_groups wg ON wg.id = ddl.group_id
-                WHERE ddl.demand_id = ?
-                AND wg.evolution_group_jid IS NOT NULL
-            ");
-            $grpStmt->execute([$demandId]);
-            $dispatchedGroups = $grpStmt->fetchAll(PDO::FETCH_ASSOC);
-            
-            if (!empty($dispatchedGroups)) {
-                $api = new WhatsAppApi();
-                $finalizationMsg = "✅ *[CAPTAÇÃO FINALIZADA]*\n\n"
-                    . "A captação *#" . $demandId . "* foi concluída.\n"
-                    . "📋 Especialidade: " . $specialty . "\n"
-                    . "👤 Profissional selecionado.\n\n"
-                    . "Obrigado a todos que demonstraram interesse! 🙏";
-                
-                foreach ($dispatchedGroups as $grp) {
-                    $groupJid = (string)$grp['evolution_group_jid'];
-                    if ($groupJid !== '') {
-                        $api->sendText($groupJid, $finalizationMsg);
-                        error_log("[PRE_ADMISSAO_APPROVE] Mensagem de finalização enviada para grupo: " . $grp['name']);
-                    }
-                }
-            }
-        }
+        require_once __DIR__ . '/app/demand_captation_handler.php';
+        demand_mark_selected_professional((int)$demandId, (int)$assignment['professional_user_id']);
+        $specialty = (string)($assignment['specialty'] ?? '');
+        captacao_finalize_groups((int)$demandId, $specialty !== '' ? $specialty : null, captacao_finalize_message((int)$demandId, $specialty));
     } catch (Throwable $grpErr) {
         error_log('[PRE_ADMISSAO_APPROVE] Erro ao enviar finalização no grupo: ' . $grpErr->getMessage());
     }

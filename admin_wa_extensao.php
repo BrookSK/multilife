@@ -1,0 +1,219 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Extensão do WhatsApp (Chrome) na captação em grupo: liga/desliga, URL e token para a
+ * extensão, números conectados, tarefas e um simulador para testar sem o WhatsApp.
+ * Regras em app/wa_extension.php.
+ */
+
+require_once __DIR__ . '/app/bootstrap.php';
+
+auth_require_login();
+rbac_require_permission('admin.settings.manage');
+
+wa_ext_ensure_schema();
+$token = wa_ext_token(true);
+$enabled = wa_ext_enabled();
+$baseUrl = wa_ext_base_url();
+$devices = wa_ext_devices();
+$tasks = db()->query("SELECT t.*, d.title AS card_title, wg.name AS group_name, wg.evolution_group_jid
+    FROM wa_extension_tasks t
+    LEFT JOIN demands d ON d.id = t.card_id
+    LEFT JOIN whatsapp_groups wg ON wg.id = t.group_id
+    ORDER BY t.id DESC LIMIT 40")->fetchAll(PDO::FETCH_ASSOC);
+$events = db()->query('SELECT id, event_id, type, phone, task_id, received_at, processed_at, attempts, error
+    FROM wa_extension_events ORDER BY id DESC LIMIT 25')->fetchAll(PDO::FETCH_ASSOC);
+$simId = trim((string)($_GET['sim'] ?? ''));
+$simTask = $simId !== '' ? wa_ext_task($simId) : null;
+$simLog = null;
+if ($simTask && (int)$simTask['dispatch_log_id'] > 0) {
+    $st = db()->prepare('SELECT * FROM demand_dispatch_logs WHERE id = ?');
+    $st->execute([(int)$simTask['dispatch_log_id']]);
+    $simLog = $st->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+$statusTag = [
+    'pendente' => ['Na fila', 'xBlue'], 'entregue' => ['Entregue à extensão', 'xWait'], 'recebida' => ['Recebida', 'xWait'],
+    'executando' => ['Executando', 'xWait'], 'concluida' => ['Concluída', 'xOk'], 'falhou' => ['Falhou', 'xBad'], 'expirada' => ['Expirada', 'xBad'],
+];
+
+view_header('Extensão do WhatsApp');
+
+echo '<style>
+.xMuted{font-size:13px;color:hsl(var(--muted-foreground));line-height:1.5}
+.xRow{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.xRow form{margin:0}
+.xTag{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;white-space:nowrap}
+.xOk{background:#dcfce7;color:#166534}.xBad{background:#fee2e2;color:#991b1b}.xWait{background:#fef9c3;color:#854d0e}.xGray{background:#f1f5f9;color:#475569}.xBlue{background:#dbeafe;color:#1e40af}
+.xCopy{display:flex;gap:8px;align-items:center;min-width:0}
+.xCopy input{flex:1;min-width:0;font-family:monospace;font-size:13px}
+.xTable{width:100%;border-collapse:collapse;font-size:13px}
+.xTable th{text-align:left;font-size:12px;color:hsl(var(--muted-foreground));padding:8px 6px;border-bottom:1px solid hsl(var(--border));white-space:nowrap}
+.xTable td{padding:8px 6px;border-bottom:1px solid hsl(var(--border));vertical-align:top;overflow-wrap:anywhere}
+.xTable td.xNo{white-space:nowrap;overflow-wrap:normal}
+.xSmall{font-size:12px;color:hsl(var(--muted-foreground));margin-top:2px;overflow-wrap:anywhere}
+.xMode{display:flex !important;flex-direction:row !important;gap:8px;align-items:flex-start;font-weight:600 !important;border:1px solid hsl(var(--border));border-radius:10px;padding:10px 12px;cursor:pointer;flex:1 1 260px}
+.xMode input{width:18px !important;height:18px;flex:0 0 18px;margin:2px 0 0 !important}
+.xSimGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+@media (max-width:760px){
+  .xTable thead{display:none}
+  .xTable,.xTable tbody,.xTable tr,.xTable td{display:block;width:100%}
+  .xTable tr{border:1px solid hsl(var(--border));border-radius:10px;margin-bottom:10px;padding:6px}
+  .xTable td{border:none;padding:4px 6px}
+  .xTable td[data-l]::before{content:attr(data-l) ": ";font-weight:700;color:hsl(var(--muted-foreground));font-size:12px}
+}
+</style>';
+
+echo '<div class="grid">';
+echo '<section class="card col12"><div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-end">';
+echo '<div style="min-width:0"><div style="font-size:22px;font-weight:900">Extensão do WhatsApp na captação</div>';
+echo '<div class="xMuted" style="max-width:860px;margin-top:6px">Com a extensão ligada, o "Realizar Captação" monta tudo e entrega para a extensão do Chrome, que roda no WhatsApp Web: '
+    . 'ela cria ou acha o grupo, adiciona os profissionais, convida quem não entrou, envia a mensagem e devolve o resultado e as reações. '
+    . 'O card só vira "Em Captação" quando a extensão confirma o envio. A conversa no privado com o profissional continua pela GOWA.</div></div>';
+echo '<div class="xRow"><a class="btn" href="/admin_settings.php">← Configurações</a><a class="btn" href="/admin_captacao_automatica.php">🤖 Captação automática</a></div>';
+echo '</div></section>';
+
+// ---------- Configuração ----------
+echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Como a captação em grupo sai</div>';
+echo '<form method="post" action="/admin_wa_extensao_post.php" style="display:grid;gap:12px"><input type="hidden" name="action" value="mode">';
+echo '<div class="xRow" style="align-items:stretch">';
+echo '<label class="xMode"><input type="radio" name="mode" value="gowa"' . ($enabled ? '' : ' checked') . '><span>Pela GOWA (como antes)<span class="xSmall" style="display:block;font-weight:400">O sistema cria o grupo, adiciona e envia pela GOWA.</span></span></label>';
+echo '<label class="xMode"><input type="radio" name="mode" value="extensao"' . ($enabled ? ' checked' : '') . '><span>Pela extensão do WhatsApp<span class="xSmall" style="display:block;font-weight:400">O sistema cria a tarefa e a extensão faz o grupo e o envio.</span></span></label>';
+echo '</div>';
+echo '<div class="xRow"><button class="btn btnPrimary" type="submit">Salvar</button><span class="xTag ' . ($enabled ? 'xOk' : 'xGray') . '">Agora: ' . ($enabled ? 'extensão' : 'GOWA') . '</span></div>';
+echo '</form>';
+echo '<div style="display:grid;gap:12px;margin-top:16px">';
+echo '<div><div style="font-weight:700;font-size:13px;margin-bottom:4px">URL base (cole na extensão: ⚙ → Configurar URL e token)</div>'
+    . '<div class="xCopy"><input id="xUrl" readonly value="' . h($baseUrl) . '"><button class="btn" type="button" data-copy="xUrl">Copiar</button></div></div>';
+echo '<div><div style="font-weight:700;font-size:13px;margin-bottom:4px">Token</div>'
+    . '<div class="xCopy"><input id="xTok" readonly value="' . h($token) . '"><button class="btn" type="button" data-copy="xTok">Copiar</button></div>'
+    . '<form method="post" action="/admin_wa_extensao_post.php" style="margin-top:8px" onsubmit="return confirm(\'Gerar um token novo? A extensão para de funcionar até você colar o token novo nela.\')">'
+    . '<input type="hidden" name="action" value="token"><button class="btn" type="submit" style="width:auto">Gerar novo token</button></form></div>';
+echo '<div class="xSmall">Rotas: <code>POST ' . h($baseUrl) . '/claim</code>, <code>POST ' . h($baseUrl) . '/events</code> e <code>GET ' . h($baseUrl) . '/watch</code>. '
+    . 'O token vai em <code>Authorization: Bearer</code> ou <code>X-Wa-Token</code>.</div>';
+echo '</div></section>';
+
+// ---------- Números ----------
+echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Extensões que já falaram com o sistema</div>';
+if (!$devices) {
+    echo '<div class="xMuted">Nenhuma ainda. Depois de configurar a URL e o token na extensão, o número aparece aqui em poucos segundos.</div>';
+} else {
+    echo '<div style="overflow-x:auto"><table class="xTable"><thead><tr><th>Número</th><th>Situação</th><th>Último contato</th><th>Mesmo número no sistema</th><th>Versão</th></tr></thead><tbody>';
+    foreach ($devices as $d) {
+        $on = !empty($d['online']);
+        $tag = $on ? '<span class="xTag xOk">Online</span>' : ((int)$d['wa_ready'] === 0 && (int)$d['idle_s'] <= WA_EXT_ONLINE_SECONDS
+            ? '<span class="xTag xWait">WhatsApp Web carregando</span>' : '<span class="xTag xBad">Extensão offline</span>');
+        echo '<tr><td data-l="Número"><strong>' . h((string)$d['phone']) . '</strong></td>'
+            . '<td data-l="Situação">' . $tag . '</td>'
+            . '<td data-l="Último contato">' . h((string)($d['last_claim_at'] ?? '—')) . ($d['idle_s'] !== null ? '<div class="xSmall">há ' . (int)$d['idle_s'] . ' s</div>' : '') . '</td>'
+            . '<td data-l="No sistema">' . ((string)$d['instance_name'] !== '' ? h((string)$d['instance_name']) . '<div class="xSmall">o reloginho abre a conversa por este WhatsApp</div>' : '<span class="xTag xGray">Não conectado no sistema</span><div class="xSmall">a conversa abre pelo WhatsApp do atendente</div>') . '</td>'
+            . '<td data-l="Versão">' . h((string)($d['version'] ?? '')) . '</td></tr>';
+    }
+    echo '</tbody></table></div>';
+}
+echo '</section>';
+
+// ---------- Simulador ----------
+if ($simTask) {
+    $p = json_decode((string)$simTask['payload'], true) ?: [];
+    [$stTxt, $stCls] = $statusTag[(string)$simTask['status']] ?? [(string)$simTask['status'], 'xGray'];
+    echo '<section class="card col12" id="sim"><div style="font-weight:800;font-size:16px;margin-bottom:6px">Testar sem o WhatsApp: tarefa ' . h((string)$simTask['task_id']) . ' <span class="xTag ' . $stCls . '">' . h($stTxt) . '</span></div>';
+    echo '<div class="xMuted" style="margin-bottom:10px">Cada botão faz o que a extensão faria e passa pelas mesmas funções das rotas. Nada vai para o WhatsApp, mas o card, o grupo e a Lista de Espera mudam de verdade: use só com cards de teste.</div>';
+    echo '<div class="xSmall" style="margin-bottom:10px">Card #' . (int)$simTask['card_id'] . ' · grupo "' . h((string)($p['group']['name'] ?? '')) . '" · ' . count((array)($p['professionals'] ?? [])) . ' profissional(is) · '
+        . 'número: ' . h((string)($simTask['sender_phone'] ?? 'qualquer extensão')) . ' · mensagem: ' . h((string)($simLog['dispatch_status'] ?? '—')) . '</div>';
+    $sb = static function (string $action, string $label, string $cls = '') use ($simTask): void {
+        echo '<form method="post" action="/admin_wa_extensao_post.php"><input type="hidden" name="action" value="sim"><input type="hidden" name="sim_action" value="' . h($action) . '">'
+            . '<input type="hidden" name="task_id" value="' . h((string)$simTask['task_id']) . '"><input type="hidden" name="phone" class="xSimPhone" value="">'
+            . '<button class="btn ' . $cls . '" type="submit" style="width:100%">' . h($label) . '</button></form>';
+    };
+    echo '<label style="display:block;max-width:360px;margin-bottom:10px">Número da extensão (claim e eventos)<input id="xSimPhoneIn" value="' . h((string)($simTask['sender_phone'] ?? ($devices[0]['phone'] ?? ''))) . '" placeholder="5517911110000"></label>';
+    echo '<div class="xSimGrid">';
+    $sb('claim', '1. Pegar a tarefa (claim)');
+    $sb('received', '2. Recebi a tarefa');
+    $sb('progress', '3. Progresso: adicionando');
+    $sb('group_ready', '4. Grupo pronto');
+    $sb('result_ok', '5. Resultado: enviado', 'btnPrimary');
+    $sb('result_error', '5b. Resultado: erro "não sou admin"');
+    $sb('ack_fail', 'WhatsApp recusou depois (ack -1)');
+    $sb('duplicate', 'Repetir o mesmo resultado (event_id igual)');
+    echo '</div>';
+    if ((string)$simTask['type'] === 'captacao') {
+        echo '<form method="post" action="/admin_wa_extensao_post.php" style="margin-top:14px;display:grid;gap:10px"><input type="hidden" name="action" value="sim">'
+            . '<input type="hidden" name="task_id" value="' . h((string)$simTask['task_id']) . '"><input type="hidden" name="phone" class="xSimPhone" value="">'
+            . '<div style="font-weight:700">Reação de um profissional</div>'
+            . '<div class="xSimGrid"><label>Número de quem reagiu<input name="reactor" placeholder="5521988093160" required></label>'
+            . '<label>Nome<input name="push_name" placeholder="Ana Fisio"></label><label>Emoji<input name="emoji" value="👍" maxlength="8"></label></div>'
+            . '<div class="xRow"><button class="btn btnPrimary" type="submit" name="sim_action" value="reaction">Reagiu agora</button>'
+            . '<button class="btn" type="submit" name="sim_action" value="reaction_sync">Reação recuperada (sync)</button>'
+            . '<button class="btn" type="submit" name="sim_action" value="reaction_removed">Tirou a reação</button></div></form>';
+    }
+    echo '<div class="xRow" style="margin-top:12px"><a class="btn" href="/demands_view.php?id=' . (int)$simTask['card_id'] . '" target="_blank">Abrir o card</a>'
+        . '<a class="btn" href="/chat_web.php?type=lista_espera&q=" target="_blank">Abrir a Lista de Espera</a>'
+        . '<a class="btn" href="/chat_web.php?type=grupos" target="_blank">Abrir os Grupos</a>'
+        . '<a class="btn" href="/admin_wa_extensao.php">Fechar o teste</a></div>';
+    echo '</section>';
+}
+
+// ---------- Tarefas ----------
+echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Tarefas recentes</div>';
+if (!$tasks) {
+    echo '<div class="xMuted">Nenhuma tarefa ainda. Ligue a extensão acima e clique em "Realizar Captação" num card.</div>';
+} else {
+    echo '<div style="overflow-x:auto"><table class="xTable"><thead><tr><th>Tarefa</th><th>Card</th><th>Grupo</th><th>Número</th><th>Situação</th><th>Criada</th><th></th></tr></thead><tbody>';
+    foreach ($tasks as $t) {
+        [$stTxt, $stCls] = $statusTag[(string)$t['status']] ?? [(string)$t['status'], 'xGray'];
+        $kind = (string)$t['type'] === 'captacao' ? 'Captação' : ((string)$t['purpose'] === 'finalizacao' ? 'Captação finalizada' : 'Mensagem no grupo');
+        echo '<tr><td data-l="Tarefa"><strong>' . h($kind) . '</strong><div class="xSmall">' . h((string)$t['task_id']) . '</div></td>'
+            . '<td data-l="Card"><a href="/demands_view.php?id=' . (int)$t['card_id'] . '" target="_blank">#' . (int)$t['card_id'] . '</a> ' . h(mb_strimwidth((string)($t['card_title'] ?? ''), 0, 60, '…')) . '</td>'
+            . '<td data-l="Grupo">' . h((string)($t['group_name'] ?? '—')) . ((string)($t['evolution_group_jid'] ?? '') !== '' ? '<div class="xSmall">' . h((string)$t['evolution_group_jid']) . '</div>' : '<div class="xSmall">ainda sem ID do WhatsApp</div>') . '</td>'
+            . '<td class="xNo" data-l="Número">' . h((string)($t['claimed_by_phone'] ?: ($t['sender_phone'] ?: 'qualquer'))) . '</td>'
+            . '<td data-l="Situação"><span class="xTag ' . $stCls . '">' . h($stTxt) . '</span>'
+            . ((string)($t['phase'] ?? '') !== '' ? '<div class="xSmall">fase: ' . h((string)$t['phase']) . '</div>' : '')
+            . ((int)$t['attempts'] > 1 ? '<div class="xSmall">' . (int)$t['attempts'] . ' entregas</div>' : '')
+            . ((string)($t['error'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">' . h(mb_strimwidth((string)($t['error_code'] ? $t['error_code'] . ': ' : '') . (string)$t['error'], 0, 200, '…')) . '</div>' : '') . '</td>'
+            . '<td data-l="Criada">' . h((string)$t['created_at']) . '</td>'
+            . '<td class="xNo" data-l="Teste"><a class="btn" style="font-size:12px;padding:4px 10px" href="/admin_wa_extensao.php?sim=' . h(rawurlencode((string)$t['task_id'])) . '#sim">Testar</a></td></tr>';
+    }
+    echo '</tbody></table></div>';
+}
+echo '</section>';
+
+// ---------- Eventos ----------
+echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Últimos eventos recebidos</div>';
+if (!$events) {
+    echo '<div class="xMuted">Nenhum evento ainda.</div>';
+} else {
+    echo '<div style="overflow-x:auto"><table class="xTable"><thead><tr><th>Quando</th><th>Tipo</th><th>Número</th><th>Tarefa</th><th>Processado</th></tr></thead><tbody>';
+    foreach ($events as $e) {
+        echo '<tr><td data-l="Quando">' . h((string)$e['received_at']) . '</td><td data-l="Tipo">' . h((string)$e['type']) . '</td>'
+            . '<td data-l="Número">' . h((string)($e['phone'] ?? '')) . '</td><td data-l="Tarefa">' . h((string)($e['task_id'] ?? '')) . '</td>'
+            . '<td data-l="Processado">' . ($e['processed_at'] !== null ? '<span class="xTag xOk">Sim</span>' : '<span class="xTag xBad">Não</span>')
+            . ((string)($e['error'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">' . h(mb_strimwidth((string)$e['error'], 0, 200, '…')) . '</div>' : '') . '</td></tr>';
+    }
+    echo '</tbody></table></div>';
+}
+echo '</section>';
+echo '</div>';
+?>
+<script>
+(function () {
+  document.querySelectorAll('[data-copy]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var i = document.getElementById(b.getAttribute('data-copy'));
+      i.select();
+      try { navigator.clipboard.writeText(i.value); } catch (e) { document.execCommand('copy'); }
+      b.textContent = 'Copiado';
+      setTimeout(function () { b.textContent = 'Copiar'; }, 1500);
+    });
+  });
+  var ph = document.getElementById('xSimPhoneIn');
+  document.querySelectorAll('form').forEach(function (f) {
+    f.addEventListener('submit', function () {
+      f.querySelectorAll('.xSimPhone').forEach(function (h) { h.value = ph ? ph.value : ''; });
+    });
+  });
+})();
+</script>
+<?php
+view_footer();

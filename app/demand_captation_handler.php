@@ -18,33 +18,121 @@ declare(strict_types=1);
  * @param int|null $patientId ID do paciente (se conhecido)
  * @param string|null $specialty Especialidade (se conhecida)
  */
+/**
+ * Marca o profissional escolhido como 'selected' na lista de interessados do card (sai
+ * da Lista de Espera). Procura pelo usuário e, sem achar, pelo telefone (8 últimos dígitos).
+ */
+function demand_mark_selected_professional(int $demandId, int $userId): void
+{
+    if ($demandId <= 0 || $userId <= 0) {
+        return;
+    }
+    try {
+        $stmt = db()->prepare("UPDATE demand_interested_professionals SET status = 'selected', selected_at = NOW()
+                               WHERE demand_id = ? AND user_id = ? AND status <> 'selected'");
+        $stmt->execute([$demandId, $userId]);
+        if ($stmt->rowCount() > 0) {
+            return;
+        }
+        $stmtPhone = db()->prepare('SELECT phone FROM users WHERE id = ?');
+        $stmtPhone->execute([$userId]);
+        $cleanPhone = (string)preg_replace('/[^0-9]/', '', (string)($stmtPhone->fetchColumn() ?: ''));
+        if (strlen($cleanPhone) >= 8) {
+            db()->prepare("UPDATE demand_interested_professionals SET status = 'selected', selected_at = NOW(), user_id = ?
+                           WHERE demand_id = ? AND phone LIKE ? AND status <> 'selected'")
+                ->execute([$userId, $demandId, '%' . substr($cleanPhone, -8) . '%']);
+        }
+    } catch (Throwable $e) {
+        error_log('[CAPTATION] Erro ao marcar profissional selecionado: ' . $e->getMessage());
+    }
+}
+
+/** Texto da mensagem de encerramento no grupo. */
+function captacao_finalize_message(int $demandId, string $specialty): string
+{
+    return "✅ *[CAPTAÇÃO FINALIZADA]*\n\n"
+        . "A captação *#$demandId* foi concluída.\n"
+        . "📋 Especialidade: " . $specialty . "\n"
+        . "👤 Profissional selecionado.\n\n"
+        . "Obrigado a todos que demonstraram interesse! 🙏";
+}
+
+/**
+ * Manda a CAPTAÇÃO FINALIZADA nos grupos onde a captação do card saiu (um envio por grupo).
+ *  - Captação feita pela extensão: vira tarefa da extensão, para o número dono do grupo.
+ *  - Captação feita pela GOWA: sai pelo número dono do grupo (antes saía pelo número
+ *    padrão, que pode não ser admin do grupo fechado).
+ * Com $onlySpecialty, só os grupos dessa especialidade (card multidisciplinar tem um grupo
+ * por especialidade; antes a mensagem ia para todos).
+ *
+ * @return int grupos avisados (ou com a tarefa criada)
+ */
+function captacao_finalize_groups(int $demandId, ?string $onlySpecialty, string $message): int
+{
+    $same = static function (string $a, string $b): bool {
+        $ka = specialty_key($a);
+        $kb = specialty_key($b);
+        if ($ka !== '' && $kb !== '') {
+            return $ka === $kb;
+        }
+        return location_normalize($a) === location_normalize($b);
+    };
+    $count = 0;
+    try {
+        $st = db()->prepare("SELECT * FROM demand_dispatch_logs WHERE demand_id = ? AND dispatch_status = 'sent' AND group_id IS NOT NULL ORDER BY id DESC");
+        $st->execute([$demandId]);
+        $gq = db()->prepare('SELECT * FROM whatsapp_groups WHERE id = ?');
+        $done = [];
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $log) {
+            $groupId = (int)$log['group_id'];
+            if (isset($done[$groupId])) {
+                continue;
+            }
+            $gq->execute([$groupId]);
+            $g = $gq->fetch(PDO::FETCH_ASSOC);
+            $jid = $g ? trim((string)($g['evolution_group_jid'] ?? '')) : '';
+            if (!$g || $jid === '') {
+                continue;
+            }
+            if ($onlySpecialty !== null && trim($onlySpecialty) !== '' && !$same((string)$g['specialty'], $onlySpecialty)) {
+                continue;
+            }
+            $done[$groupId] = true;
+            try {
+                if ((string)($log['via'] ?? '') === 'extensao' && function_exists('wa_ext_task_group_message')) {
+                    $ok = wa_ext_task_group_message($log + [
+                        'evolution_group_jid' => $jid,
+                        'ext_group_ref' => (string)($g['ext_group_ref'] ?? ''),
+                        'group_name' => (string)$g['name'],
+                        'owner_phone' => (string)($g['owner_phone'] ?? ''),
+                    ], 'finalizacao', $message);
+                } else {
+                    $inst = trim((string)($g['instance_name'] ?? ''));
+                    $api = $inst !== '' ? new WhatsAppApi(null, null, $inst) : new WhatsAppApi();
+                    $res = $api->sendText($jid, $message, []);
+                    $ok = (int)($res['status'] ?? 0) >= 200 && (int)($res['status'] ?? 0) < 300;
+                }
+                if ($ok) {
+                    $count++;
+                }
+                error_log('[CAPTATION] Finalização do card #' . $demandId . ' no grupo "' . $g['name'] . '": ' . ($ok ? 'ok' : 'falhou'));
+            } catch (Throwable $e) {
+                error_log('[CAPTATION] Erro ao enviar finalização no grupo ' . $jid . ': ' . $e->getMessage());
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('[CAPTATION] Erro na finalização dos grupos: ' . $e->getMessage());
+    }
+    return $count;
+}
+
 function demand_on_admitted(int $demandId, int $selectedProfessionalUserId, ?int $patientId = null, ?string $specialty = null): void
 {
     try {
+        // Especialidade informada pela tela: só os grupos dela recebem a finalização.
+        $finalizeOnly = $specialty;
         // Marcar o profissional selecionado na lista de interessados
-        $stmt = db()->prepare("
-            UPDATE demand_interested_professionals 
-            SET status = 'selected', selected_at = NOW()
-            WHERE demand_id = ? AND user_id = ?
-        ");
-        $stmt->execute([$demandId, $selectedProfessionalUserId]);
-        
-        // Se não encontrou pelo user_id, tentar pelo telefone
-        if ($stmt->rowCount() === 0) {
-            $stmtPhone = db()->prepare("SELECT phone FROM users WHERE id = ?");
-            $stmtPhone->execute([$selectedProfessionalUserId]);
-            $profRow = $stmtPhone->fetch();
-            if ($profRow && !empty($profRow['phone'])) {
-                $cleanPhone = preg_replace('/[^0-9]/', '', $profRow['phone']);
-                $phoneSuffix = substr($cleanPhone, -8);
-                $stmtUpdate = db()->prepare("
-                    UPDATE demand_interested_professionals 
-                    SET status = 'selected', selected_at = NOW(), user_id = ?
-                    WHERE demand_id = ? AND phone LIKE ?
-                ");
-                $stmtUpdate->execute([$selectedProfessionalUserId, $demandId, '%' . $phoneSuffix . '%']);
-            }
-        }
+        demand_mark_selected_professional($demandId, $selectedProfessionalUserId);
         
         // Criar vínculo paciente-profissional automaticamente
         if ($patientId === null) {
@@ -91,32 +179,9 @@ function demand_on_admitted(int $demandId, int $selectedProfessionalUserId, ?int
             }
         }
         
-        // Enviar mensagem no grupo (se encontrar o grupo da captação)
-        $stmtGroup = db()->prepare("
-            SELECT dl.id, g.evolution_group_jid, d.title
-            FROM demand_dispatch_logs dl
-            LEFT JOIN whatsapp_groups g ON g.id = dl.group_id
-            LEFT JOIN demands d ON d.id = dl.demand_id
-            WHERE dl.demand_id = ? AND dl.dispatch_status = 'sent' AND g.evolution_group_jid IS NOT NULL
-            LIMIT 1
-        ");
-        $stmtGroup->execute([$demandId]);
-        $groupRow = $stmtGroup->fetch();
-        
-        if ($groupRow && !empty($groupRow['evolution_group_jid'])) {
-            try {
-                $api = new WhatsAppApi();
-                $groupMsg = "✅ *[CAPTAÇÃO FINALIZADA]*\n\n"
-                    . "A captação *#$demandId* foi concluída.\n"
-                    . "📋 Especialidade: " . ($specialty ?? '') . "\n"
-                    . "👤 Profissional selecionado.\n\n"
-                    . "Obrigado a todos que demonstraram interesse! 🙏";
-                $api->sendText($groupRow['evolution_group_jid'], $groupMsg, []);
-                error_log("[CAPTATION] Mensagem de encerramento enviada no grupo para demanda #$demandId");
-            } catch (Exception $e) {
-                error_log("[CAPTATION] Erro ao enviar msg no grupo: " . $e->getMessage());
-            }
-        }
+        // CAPTAÇÃO FINALIZADA nos grupos da captação (pelo número dono de cada grupo;
+        // captação feita pela extensão vira tarefa da extensão).
+        captacao_finalize_groups($demandId, $finalizeOnly, captacao_finalize_message($demandId, (string)($specialty ?? '')));
         
         error_log("[CAPTATION] Demanda #$demandId admitida - profissional #$selectedProfessionalUserId selecionado");
     } catch (Exception $e) {

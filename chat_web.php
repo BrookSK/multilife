@@ -2546,7 +2546,8 @@ if ($chatType === 'grupos') {
     $waitStep = 200;
     $waitLimit = isset($_GET['wl']) ? (int)$_GET['wl'] : $waitStep;
     $waitLimit = max($waitStep, min(5000, $waitLimit));
-    $waitWhere = "dip.status = 'interested'";
+    // Card já fechado (admitido, concluído ou cancelado) sai da lista.
+    $waitWhere = "dip.status = 'interested' AND d.status NOT IN ('admitido','concluido','cancelado')";
     $waitParams = [];
     $waitQ = trim((string)($searchQuery ?? ''));
     if ($waitQ !== '') {

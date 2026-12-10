@@ -34,6 +34,11 @@ if ($onlyJobId <= 0 && function_exists('wa_test_tick')) {
 if ($onlyJobId <= 0 && function_exists('cap_auto_tick')) {
     try { cap_auto_tick(); } catch (Throwable $e) { error_log('[CRON] captação automática: ' . $e->getMessage()); }
 }
+// Extensão do WhatsApp: tarefa sem resultado volta para a fila (mesmo task_id), expira as
+// que passaram do limite e reprocessa eventos que falharam.
+if ($onlyJobId <= 0 && function_exists('wa_ext_tick')) {
+    try { wa_ext_tick(); } catch (Throwable $e) { error_log('[CRON] extensão do WhatsApp: ' . $e->getMessage()); }
+}
 // Trazer mensagens dos últimos dias: continua o que a tela começou (se ela foi fechada)
 if ($onlyJobId <= 0 && function_exists('wa_hist_tick')) {
     try { wa_hist_tick(25); } catch (Throwable $e) { error_log('[CRON] trazer mensagens: ' . $e->getMessage()); }

@@ -31,7 +31,7 @@ function dispatch_tracker_render(): void
   var finished = {};   // runId -> true (já mostrado como concluído)
   var hidden = {};     // runId -> true (usuário ocultou enquanto rodava; reaparece só com o resultado)
   var timer = null;
-  var phasePercent = { queued: 10, starting: 20, creating_group: 40, syncing_members: 55, adding_members: 70, sending: 85, done: 100 };
+  var phasePercent = { queued: 10, waiting_extension: 15, starting: 20, creating_group: 40, syncing_members: 55, adding_members: 70, sending: 85, done: 100 };
 
   function load(){ try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch(e){ return {}; } }
   function save(m){ try { localStorage.setItem(KEY, JSON.stringify(m)); } catch(e){} }

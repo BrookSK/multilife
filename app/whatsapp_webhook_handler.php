@@ -686,6 +686,12 @@ function wa_wh_handle_reaction(string $rawJid, array $reaction, bool $fromMe, st
             chat_webhook_trace($traceEvent, $key, 'reação ignorada: captação #' . (int)$dispatch['demand_id'] . ' encerrada', $reactor, $traceInfo);
             return;
         }
+        // Captação enviada pela extensão do WhatsApp: o interesse vem da extensão (número
+        // real, remoção, recuperação). A GOWA do mesmo número só guarda a reação no chat.
+        if (function_exists('wa_ext_log_is_extension') && wa_ext_log_is_extension((int)$dispatch['id'])) {
+            chat_webhook_trace($traceEvent, $key, 'reação gravada; captação #' . (int)$dispatch['demand_id'] . ' é da extensão (o interesse vem dela)', $reactor, $traceInfo);
+            return;
+        }
         // Telefone real de quem reagiu (participantPn/participantAlt ou mapa LID).
         // Sem número real, guarda o LID (phone_jid @lid) e não tenta achar o usuário.
         $isLid = substr($reactor, -4) === '@lid';

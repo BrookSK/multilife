@@ -615,10 +615,15 @@ $professionalPhones = [];
 $cloudDirect = function_exists('wa_cloud_captacao_mode') && wa_cloud_captacao_mode() === 'direct'
     && ((function_exists('wa_is_cloud') && wa_is_cloud()) || (function_exists('wa_groups_provider') && wa_groups_provider() === 'cloud'));
 
+// EXTENSÃO DO WHATSAPP (Configurações → WhatsApp → Extensão): o grupo, os membros e o
+// envio ficam com a extensão do Chrome (app/wa_extension.php). Aqui só se monta a tarefa,
+// depois do texto pronto (mais abaixo). O bloco de grupo da GOWA não roda.
+$extMode = !$cloudDirect && function_exists('wa_ext_enabled') && wa_ext_enabled();
+
 // Buscar grupo compatível: especialidade + cidade + UF (+ zona). Nunca reaproveita
 // grupo de outra cidade.
 $groups = [];
-if (!$cloudDirect):
+if (!$cloudDirect && !$extMode):
 $foundGroup = dispatch_find_group($specialty, $city, $state, $zone, $captadorInstanceName);
 if ($foundGroup === null) {
     // Ninguém cria o MESMO grupo ao mesmo tempo: duas captações simultâneas da mesma
@@ -1145,7 +1150,7 @@ if (count($groups) === 0) {
 }
 // Grupo criado e gravado em whatsapp_groups: libera as captações que estavam esperando.
 dispatch_group_lock_release();
-endif; // !$cloudDirect
+endif; // !$cloudDirect && !$extMode
 
 $tpl = trim((string)admin_setting_get(
     'demands.whatsapp_template',
@@ -1410,6 +1415,34 @@ if ($recentDispatch->fetch()) {
     // significa reprocessamento/retry do mesmo run — não é erro, apenas evita
     // enviar a captação em duplicidade. Encerra marcando o run como concluído.
     demand_dispatch_run_finish($DISPATCH_RUN_ID, 'completed', 'Captação já havia sido disparada há instantes (envio duplicado evitado).');
+    dispatch_stop();
+}
+
+// ====================================================================
+// EXTENSÃO DO WHATSAPP: cria a tarefa (grupo, profissionais, equipe e texto com o #CAP).
+// O card só vira "Em Captação" quando a extensão confirmar o envio (task_result).
+// ====================================================================
+if ($extMode) {
+    $extTeam = dispatch_team_phones($captacaoTestMode, auth_user_id());
+    $extRes = wa_ext_dispatch_from_worker([
+        'demand_id' => (int)$id,
+        'sub_request_id' => (int)$subRequestId,
+        'run_id' => $DISPATCH_RUN_ID,
+        'user_id' => auth_user_id(),
+        'specialty' => $specialty,
+        'city' => $city,
+        'state' => $state,
+        'zone' => $zone,
+        'location_label' => $locationLabel,
+        'phones' => $collected['phones'],
+        'team' => $extTeam,
+        'message' => $msg,
+        'captador_instance' => $captadorInstanceName,
+        'test_mode' => $captacaoTestMode,
+    ]);
+    if (empty($extRes['ok'])) {
+        dispatch_abort('Captação NÃO enviada: ' . (string)$extRes['message']);
+    }
     dispatch_stop();
 }
 

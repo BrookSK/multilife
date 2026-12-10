@@ -35,6 +35,17 @@ function dds_check_stale(array $run): array
     if (!in_array($status, ['queued', 'processing'], true) || empty($run['updated_at'])) {
         return $run;
     }
+    // Captação pela extensão do WhatsApp: quem encerra é o resultado da extensão (ou o
+    // cron, que expira a tarefa). Aqui só mostra se a extensão está offline.
+    if (function_exists('wa_ext_run_overlay')) {
+        $ov = wa_ext_run_overlay((int)$run['id']);
+        if ($ov !== null) {
+            if (!empty($ov['message'])) {
+                $run['phase_message'] = $ov['message'];
+            }
+            return $run;
+        }
+    }
     $idle = time() - (int)strtotime((string)$run['updated_at']);
     $phase = (string)($run['phase'] ?? '');
     $msg = null;

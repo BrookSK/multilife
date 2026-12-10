@@ -2277,6 +2277,7 @@ WAJS;
         echo '<a class="btn btnPrimary" href="/admin_whatsapp_events_edit.php">+ Criar Evento</a>';
         echo '<a class="btn" href="/admin_whatsapp_teste_envio.php">⏱️ Envio de teste programado</a>';
         echo '<a class="btn" href="/admin_captacao_automatica.php">🤖 Captação automática (teste de grupos)</a>';
+        echo '<a class="btn" href="/admin_wa_extensao.php">🧩 Extensão do WhatsApp (grupos)' . (function_exists('wa_ext_enabled') && wa_ext_enabled() ? ' · ligada' : '') . '</a>';
         echo '</div>';
         
         if (empty($whatsappEvents)) {
