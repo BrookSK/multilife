@@ -277,6 +277,20 @@ function cap_auto_fire_item(array $item, int $userId): array
 function cap_auto_run_next(array $c): string
 {
     $id = (int)$c['id'];
+    // Pela extensão do WhatsApp: só dispara a próxima depois que a extensão pegou a
+    // anterior. Senão, com a extensão fechada, as captações se acumulam e saem todas
+    // juntas quando ela voltar (sem respeitar os intervalos).
+    if (function_exists('wa_ext_enabled') && wa_ext_enabled() && wa_ext_tables_exist()) {
+        $wait = db()->prepare("SELECT t.task_id, t.sender_phone FROM wa_extension_tasks t
+            INNER JOIN cap_auto_items i ON i.run_id = t.run_id
+            WHERE i.campaign_id = ? AND t.type = 'captacao' AND t.status IN ('pendente','entregue') LIMIT 1");
+        $wait->execute([$id]);
+        if ($w = $wait->fetch(PDO::FETCH_ASSOC)) {
+            db()->prepare('UPDATE cap_auto_campaigns SET next_run_at = ?, last_message = ? WHERE id = ?')
+                ->execute([time() + 60, mb_substr('Esperando a extensão do WhatsApp pegar a captação anterior. ' . wa_ext_waiting_message((string)($w['sender_phone'] ?? '')), 0, 250), $id]);
+            return 'aguardando';
+        }
+    }
     $pick = db()->prepare("SELECT * FROM cap_auto_items WHERE campaign_id = ? AND status = 'pendente' ORDER BY position ASC LIMIT 1");
     $upd = db()->prepare('UPDATE cap_auto_items SET status = ?, reason = ?, run_id = ?, started_at = ? WHERE id = ?');
     for ($i = 0; $i < 30; $i++) {
@@ -362,7 +376,8 @@ function cap_auto_report(int $campaignId): array
     $sel = 'dl.id, dl.group_id, dl.dispatch_status, dl.error_message, dl.created_at'
         . ($has('capture_token') ? ', dl.capture_token' : ", '' AS capture_token")
         . ($has('external_message_id') ? ', dl.external_message_id' : ", '' AS external_message_id")
-        . ($has('instance_name') ? ', dl.instance_name' : ", '' AS instance_name");
+        . ($has('instance_name') ? ', dl.instance_name' : ", '' AS instance_name")
+        . ($has('ext_ack') ? ', dl.ext_ack' : ', NULL AS ext_ack');
     $st = db()->prepare("SELECT i.*, r.status AS run_status, r.phase_message, r.result_message, r.total_targets, r.added_count, r.sent_count,
             $sel, UNIX_TIMESTAMP(dl.created_at) AS log_ts,
             g.name AS group_name, g.evolution_group_jid AS group_jid, UNIX_TIMESTAMP(g.created_at) AS group_ts
@@ -408,9 +423,13 @@ function cap_auto_report(int $campaignId): array
                 $conf->execute([(string)$r['capture_token']]);
                 $r['confirmed'] = (bool)$conf->fetchColumn();
             } catch (Throwable $e) {}
-            if ($r['confirmed']) {
-                $t['confirmadas']++;
-            }
+        }
+        // Enviada pela extensão: confirmada quando o WhatsApp avisa entregue (2) ou lida (3).
+        if (!$r['confirmed'] && $r['ext_ack'] !== null && (int)$r['ext_ack'] >= 2) {
+            $r['confirmed'] = true;
+        }
+        if ($r['confirmed']) {
+            $t['confirmadas']++;
         }
         if ((string)($r['external_message_id'] ?? '') !== '') {
             $react->execute([(string)$r['external_message_id']]);

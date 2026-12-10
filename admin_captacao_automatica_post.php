@@ -43,7 +43,7 @@ try {
         }
         @set_time_limit(120);
         $r = cap_auto_run_next($c);
-        $back('success', $r === 'concluida' ? 'Não há mais captações na fila.' : ($r === 'pulados' ? 'Os próximos cards foram pulados (veja o motivo na lista).' : $r), '?id=' . $id);
+        $back('success', $r === 'concluida' ? 'Não há mais captações na fila.' : ($r === 'aguardando' ? 'A captação anterior ainda está esperando a extensão do WhatsApp pegar. A próxima sai depois dela.' : ($r === 'pulados' ? 'Os próximos cards foram pulados (veja o motivo na lista).' : $r)), '?id=' . $id);
     }
 } catch (Throwable $e) {
     error_log('[CAP_AUTO] ' . $action . ': ' . $e->getMessage());
