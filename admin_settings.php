@@ -1244,6 +1244,17 @@ foreach ($sections as $sectionTitle => $sectionData) {
                 . '</span></span></label>';
         }
         echo '</div>';
+        // Captação em grupo pela extensão do Chrome (tela própria: admin_wa_extensao.php)
+        $waExtOn = function_exists('wa_ext_enabled') && wa_ext_enabled();
+        echo '<div style="margin-top:12px;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:12px;border:2px solid '
+            . ($waExtOn ? 'hsl(var(--primary))' : 'hsl(var(--border))') . ';border-radius:12px">';
+        echo '<div style="min-width:0;flex:1 1 260px"><div style="font-weight:800">🧩 Captação em grupo pela extensão do WhatsApp'
+            . ' <span style="display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;' . ($waExtOn ? 'background:#dcfce7;color:#166534' : 'background:#f1f5f9;color:#475569') . '">'
+            . ($waExtOn ? 'Ligada' : 'Desligada') . '</span></div>'
+            . '<div class="helpText" style="margin-top:4px">A extensão do Chrome (WhatsApp Web) cria o grupo, envia a captação e devolve as reações. Ligada, ela substitui a integração dos grupos acima só na captação; as conversas continuam como estão. '
+            . 'Na tela da extensão você liga/desliga, copia a URL e o token e acompanha as tarefas.</div></div>';
+        echo '<a class="btn btnPrimary" href="/admin_wa_extensao.php" style="white-space:nowrap">Abrir a tela da extensão</a>';
+        echo '</div>';
         if ($waProvGroupsSet !== '') {
             $gInsts = wa_instances_of_provider($waProvGroups);
             $gCur = trim((string)($settings['whatsapp.groups_instance'] ?? ''));

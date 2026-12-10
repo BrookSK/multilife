@@ -223,6 +223,7 @@ echo '<a class="btn" href="/captation_import.php">Importar planilha</a>';
 echo '<a class="btn" href="/whatsapp_groups_list.php">Grupos WhatsApp</a>';
 if (rbac_user_can((int)auth_user_id(), 'admin.settings.manage')) {
     echo '<a class="btn" href="/admin_captacao_automatica.php">🤖 Captação automática</a>';
+    echo '<a class="btn" href="/admin_wa_extensao.php">🧩 Extensão do WhatsApp</a>';
 }
 echo '<a class="btn" href="/dashboard.php">Voltar</a>';
 echo '</div>';
