@@ -20,6 +20,22 @@ $action = (string)($_POST['action'] ?? '');
 $id = (int)($_POST['id'] ?? 0);
 
 try {
+    if ($action === 'reset') {
+        $n = cap_auto_reset_history();
+        audit_log('delete', 'cap_auto_campaigns', 'todas', null, ['automacoes' => $n]);
+        $back('success', 'Histórico zerado: ' . $n . ' automação(ões) apagada(s). Os cards e grupos continuam.', '?novo=1');
+    }
+    if ($action === 'seed') {
+        @set_time_limit(120);
+        $r = cap_auto_seed_cards((int)($_POST['single'] ?? 0), (int)($_POST['multi'] ?? 0));
+        if ($r['created'] === 0) {
+            $back('error', 'Informe quantos cards criar.', '?novo=1');
+        }
+        audit_log('create', 'demands', 'cards de teste', null, ['cards' => $r['created'], 'especialidades_multi' => $r['subs']]);
+        $back('success', $r['created'] . ' card(s) de teste criados (' . $r['first'] . ' até ' . $r['last'] . ').'
+            . ($r['subs'] > 0 ? ' ' . $r['subs'] . ' especialidade(s) nos multidisciplinares.' : '')
+            . ' Agora crie a automação abaixo com o filtro "' . CAP_AUTO_SEED_PREFIX . '".', '?novo=1&filtro=' . rawurlencode(CAP_AUTO_SEED_PREFIX));
+    }
     if ($action === 'create') {
         $r = cap_auto_create($_POST, (int)(auth_user_id() ?? 0));
         if (!$r['ok']) {

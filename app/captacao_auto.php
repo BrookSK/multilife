@@ -455,3 +455,143 @@ function cap_auto_report(int $campaignId): array
     unset($r);
     return ['items' => $rows, 'totals' => $t];
 }
+
+// ---------------------------------------------------------------------------
+// Preparar um teste novo: zerar o histórico e criar cards de teste
+// ---------------------------------------------------------------------------
+
+/** Apaga todas as automações e a fila delas. Cards, grupos, reações e interesses ficam. */
+function cap_auto_reset_history(): int
+{
+    cap_auto_ensure_schema();
+    $n = (int)db()->query('SELECT COUNT(*) FROM cap_auto_campaigns')->fetchColumn();
+    db()->exec('DELETE FROM cap_auto_items');
+    db()->exec('DELETE FROM cap_auto_campaigns');
+    return $n;
+}
+
+/** Prefixo dos cards criados pela tela ("[TESTE EXT 001] ..."). */
+const CAP_AUTO_SEED_PREFIX = '[TESTE EXT';
+
+/** Próximo número livre de "[TESTE EXT n]". */
+function cap_auto_seed_next_number(): int
+{
+    $max = 0;
+    $st = db()->prepare('SELECT title FROM demands WHERE title LIKE ?');
+    $st->execute([CAP_AUTO_SEED_PREFIX . ' %']);
+    foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $t) {
+        if (preg_match('/^\[TESTE EXT (\d+)\]/', (string)$t, $m)) {
+            $max = max($max, (int)$m[1]);
+        }
+    }
+    return $max + 1;
+}
+
+/**
+ * Cria cards de teste "Aguardando Captação" no Rio de Janeiro (4 zonas), como os lotes
+ * [TESTE 41-120]: $single com uma especialidade e $multi multidisciplinares (2 a 4
+ * especialidades). Sem Enfermagem/Técnico de Enfermagem na Zona Sul. Só insere.
+ *
+ * @return array{created:int, first:string, last:string, subs:int}
+ */
+function cap_auto_seed_cards(int $single, int $multi): array
+{
+    $single = max(0, min(200, $single));
+    $multi = max(0, min(200, $multi));
+    $places = [
+        'Centro' => [['Centro', 'Rua do Riachuelo', '20230010'], ['Lapa', 'Rua do Lavradio', '20230070'], ['Catumbi', 'Rua Frei Caneca', '20211010'], ['Glória', 'Rua Santo Amaro', '22211230']],
+        'Zona Sul' => [['Copacabana', 'Rua Barata Ribeiro', '22040002'], ['Botafogo', 'Rua Voluntários da Pátria', '22270010'], ['Flamengo', 'Rua Marquês de Abrantes', '22230061'], ['Ipanema', 'Rua Visconde de Pirajá', '22410003']],
+        'Zona Norte' => [['Tijuca', 'Rua Conde de Bonfim', '20520051'], ['Méier', 'Rua Dias da Cruz', '20720011'], ['Vila Isabel', 'Boulevard 28 de Setembro', '20551030'], ['Madureira', 'Estrada do Portela', '21351050']],
+        'Zona Oeste' => [['Barra da Tijuca', 'Avenida das Américas', '22640100'], ['Campo Grande', 'Rua Campo Grande', '23050000'], ['Pechincha', 'Avenida Geremário Dantas', '22740010'], ['Recreio dos Bandeirantes', 'Avenida das Américas', '22790701']],
+    ];
+    $specs = [
+        'Fisioterapia' => ['3x_semana', 1800.00, 'Fisioterapia 3x por semana', 'Fisioterapia motora: fortalecimento, equilíbrio e treino de marcha.'],
+        'Fonoaudiologia' => ['1x_semana', 560.00, 'Fonoaudiologia 1x por semana', 'Estimulação da linguagem e da comunicação.'],
+        'Enfermagem' => ['1x_semana', 360.00, 'Enfermagem 1x por semana', 'Curativo, avaliação clínica e orientação à família.'],
+        'Técnico de Enfermagem' => ['7x_semana', 5040.00, 'Técnico de Enfermagem diário (plantão 12h)', 'Plantão 12h: mudança de decúbito, dieta e cuidados gerais.'],
+        'Nutrição' => ['quinzenal', 200.00, 'Nutrição quinzenal', 'Ajuste da dieta e acompanhamento do peso.'],
+        'Psicologia' => ['1x_semana', 520.00, 'Psicologia 1x por semana', 'Estimulação cognitiva e orientação familiar.'],
+    ];
+    $cases = [
+        ['58', 'pós-AVC isquêmico há 45 dias, hemiparesia à direita, marcha com andador', 'AVC isquêmico com hemiparesia à direita'],
+        ['72', 'Parkinson em fase moderada, quedas frequentes, disfagia leve', 'Doença de Parkinson'],
+        ['81', 'pós-fratura de fêmur operada há 30 dias, restrito ao leito', 'Fratura de fêmur'],
+        ['66', 'Alzheimer moderado, desorientação e agitação no fim da tarde', 'Doença de Alzheimer'],
+        ['44', 'pós-COVID com fraqueza muscular e cansaço aos esforços', 'Síndrome pós-COVID'],
+        ['77', 'diabetes com lesão no pé esquerdo, curativo diário', 'Diabetes com pé diabético'],
+    ];
+    $first = ['Abel', 'Beatriz', 'Caio', 'Débora', 'Elias', 'Fernanda', 'Gustavo', 'Helena', 'Igor', 'Joana', 'Kleber', 'Larissa', 'Marcos', 'Natália', 'Otávio', 'Paula', 'Rafael', 'Sílvia', 'Tiago', 'Úrsula', 'Vitor', 'Wanda', 'Yuri', 'Zélia'];
+    $last = ['Albuquerque', 'Barreto', 'Cardoso', 'Damasceno', 'Esteves', 'Figueiredo', 'Guimarães', 'Henriques', 'Irineu', 'Junqueira', 'Lacerda', 'Macedo', 'Nogueira', 'Oliveira', 'Peixoto', 'Quintana'];
+    $insurers = ['Unimed', 'Bradesco Saúde', 'SulAmérica', 'Amil', 'Porto Seguro Saúde'];
+    $urg = ['normal', 'normal', 'urgente', 'baixa'];
+
+    $dCols = array_map('strval', db()->query('SHOW COLUMNS FROM demands')->fetchAll(PDO::FETCH_COLUMN));
+    $hasSubs = (bool)db()->query("SHOW TABLES LIKE 'demand_sub_requests'")->fetch();
+    $sCols = $hasSubs ? array_map('strval', db()->query('SHOW COLUMNS FROM demand_sub_requests')->fetchAll(PDO::FETCH_COLUMN)) : [];
+    $insertRow = static function (string $table, array $row, array $cols): int {
+        $row = array_intersect_key($row, array_flip($cols));
+        $keys = array_keys($row);
+        db()->prepare('INSERT INTO ' . $table . ' (' . implode(', ', $keys) . ') VALUES (' . implode(', ', array_fill(0, count($keys), '?')) . ')')
+            ->execute(array_values($row));
+        return (int)db()->lastInsertId();
+    };
+    $log = db()->prepare("INSERT INTO demand_status_logs (demand_id, old_status, new_status, user_id, note) VALUES (?, NULL, 'aguardando_captacao', NULL, 'card de teste criado pela Captação automática')");
+
+    $n = cap_auto_seed_next_number();
+    $zones = array_keys($places);
+    $specNames = array_keys($specs);
+    $created = 0;
+    $subsTotal = 0;
+    $firstTitle = '';
+    $lastTitle = '';
+    $total = $single + $multi;
+    for ($i = 0; $i < $total; $i++, $n++) {
+        $isMulti = $i >= $single;
+        $zone = $zones[$i % 4];
+        [$bairro, $rua, $cep] = $places[$zone][intdiv($i, 4) % 4];
+        $allowed = $zone === 'Zona Sul' ? array_values(array_diff($specNames, ['Enfermagem', 'Técnico de Enfermagem'])) : $specNames;
+        $count = $isMulti ? 2 + ($i % 3) : 1;
+        $chosen = [];
+        for ($k = 0; $k < min($count, count($allowed)); $k++) {
+            $chosen[] = $allowed[($i * 2 + $k) % count($allowed)];
+        }
+        $name = $first[$i % count($first)] . ' ' . $last[($i * 3) % count($last)] . ' ' . $last[($i * 5 + 7) % count($last)];
+        [$age, $quadro, $hd] = $cases[$i % count($cases)];
+        $num = (string)(100 + ($i * 37) % 1900);
+        $compl = ['Apto 201', 'Casa 2', null, 'Fundos', 'Apto 1003, Bloco B'][$i % 5];
+        $address = $rua . ', ' . $num . ($compl ? ' - ' . $compl : '') . ' - ' . $bairro . ' - Rio de Janeiro/RJ - CEP ' . substr($cep, 0, 5) . '-' . substr($cep, 5);
+        $insurer = $insurers[$i % count($insurers)];
+        $pad = implode(' + ', array_map(static fn($s) => $specs[$s][2], $chosen));
+        $label = sprintf('%03d', $n);
+        $title = '[TESTE EXT ' . $label . '] ' . ($isMulti ? 'Multidisciplinar' : $chosen[0]) . ' - ' . $name;
+        $main = $specs[$chosen[0]];
+        $value = $isMulti ? array_sum(array_map(static fn($s) => $specs[$s][1], $chosen)) : $main[1];
+        $dId = $insertRow('demands', [
+            'title' => $title, 'patient_name' => $name, 'specialty' => $chosen[0], 'frequency' => $main[0],
+            'urgency' => $urg[$i % 4], 'procedure_value' => $value, 'status' => 'aguardando_captacao',
+            'location_city' => 'Rio de Janeiro', 'location_state' => 'RJ', 'location_street' => $rua, 'location_number' => $num,
+            'location_complement' => $compl, 'location_neighborhood' => $bairro, 'location_zip' => $cep, 'location_zone' => $zone,
+            'location_raw' => $address, 'origin_email' => 'lucas.vacari+operadora@lrvweb.com.br',
+            'ai_summary' => 'Paciente de ' . $age . ' anos, ' . $quadro . ".\n\nServiços: " . str_replace(' + ', ', ', $pad) . ".\n\nConvênio " . $insurer . '.',
+            'captation_note' => 'Card de teste da extensão do WhatsApp.',
+            'description' => "COMUNICADO DE PROSPECÇÃO [CARD DE TESTE EXT $label]\n\nPAD: $pad.\n\nNOME DO PACIENTE: $name\n\nIDADE: $age anos\n\nCONVÊNIO: $insurer\n\nENDEREÇO: $address\n\nHD: $hd.",
+            'has_multiple_requests' => $isMulti ? 1 : 0,
+        ], $dCols);
+        try { $log->execute([$dId]); } catch (Throwable $e) {}
+        if ($isMulti && $hasSubs) {
+            foreach ($chosen as $j => $s) {
+                $insertRow('demand_sub_requests', [
+                    'demand_id' => $dId, 'specialty' => $s, 'description' => $specs[$s][3],
+                    'location_city' => 'Rio de Janeiro', 'location_state' => 'RJ', 'location_street' => $rua, 'location_neighborhood' => $bairro,
+                    'location_number' => $num, 'location_complement' => $compl, 'procedure_value' => $specs[$s][1],
+                    'urgency' => $urg[($i + $j) % 4], 'frequency' => $specs[$s][0], 'status' => 'pendente',
+                ], $sCols);
+                $subsTotal++;
+            }
+        }
+        $created++;
+        $firstTitle = $firstTitle ?: $title;
+        $lastTitle = $title;
+    }
+    return ['created' => $created, 'first' => $firstTitle, 'last' => $lastTitle, 'subs' => $subsTotal];
+}

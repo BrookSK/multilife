@@ -22,7 +22,14 @@ if ($selId <= 0 && $campaigns && !isset($_GET['novo'])) {
 $camp = $selId > 0 ? cap_auto_campaign($selId) : null;
 $report = $camp ? cap_auto_report((int)$camp['id']) : null;
 $showForm = $camp === null || isset($_GET['novo']);
-$preview = $showForm ? cap_auto_candidates((string)($_GET['filtro'] ?? '[TESTE'), true, CAP_AUTO_MAX_ITEMS) : [];
+// Cards criados por esta tela ("[TESTE EXT ...]") são o filtro padrão quando existem.
+$extSeedLeft = (int)(function () {
+    $st = db()->prepare("SELECT COUNT(*) FROM demands WHERE title LIKE ? AND status = 'aguardando_captacao'");
+    $st->execute([CAP_AUTO_SEED_PREFIX . ' %']);
+    return $st->fetchColumn();
+})();
+$defaultFilter = $extSeedLeft > 0 ? CAP_AUTO_SEED_PREFIX : '[TESTE';
+$preview = $showForm ? cap_auto_candidates((string)($_GET['filtro'] ?? $defaultFilter), true, CAP_AUTO_MAX_ITEMS) : [];
 
 $fmt = static fn(int $ts): string => $ts > 0 ? (date('d/m') === date('d/m', $ts) ? date('H:i:s', $ts) : date('d/m H:i', $ts)) : '—';
 $num = static fn(string $jid): string => (string)preg_replace('/[:@].*$/', '', $jid);
@@ -70,9 +77,24 @@ if (!$showForm) {
 }
 echo '</div></div></section>';
 
+// ---------- Preparar um teste novo ----------
+echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:4px">Preparar um teste novo</div>';
+echo '<div class="caMuted" style="margin-bottom:12px">Zerar o histórico apaga só as automações e o acompanhamento desta tela. Os cards, grupos, reações e a Lista de Espera continuam. '
+    . 'Os cards novos entram como "Aguardando Captação" no Rio de Janeiro (Centro, Zona Sul, Zona Norte e Zona Oeste), com o título "' . h(CAP_AUTO_SEED_PREFIX) . ' 001]…", '
+    . 'sem Enfermagem / Técnico de Enfermagem na Zona Sul. Agora há ' . $extSeedLeft . ' card(s) ' . h(CAP_AUTO_SEED_PREFIX) . ' esperando captação.</div>';
+echo '<div class="caRow caForms" style="align-items:flex-end">';
+echo '<form method="post" action="/admin_captacao_automatica_post.php" onsubmit="return confirm(\'Zerar o histórico? Todas as automações e o acompanhamento delas serão apagados (as que estão rodando param). Os cards e grupos ficam.\')">'
+    . '<input type="hidden" name="action" value="reset"><button class="btn" type="submit">🧹 Zerar o histórico das automações</button></form>';
+echo '<form method="post" action="/admin_captacao_automatica_post.php" class="caRow" style="align-items:flex-end" onsubmit="return confirm(\'Criar os cards de teste agora?\')">'
+    . '<input type="hidden" name="action" value="seed">'
+    . '<label style="max-width:170px">Cards com 1 especialidade<input type="number" name="single" min="0" max="200" value="20"></label>'
+    . '<label style="max-width:170px">Multidisciplinares<input type="number" name="multi" min="0" max="200" value="20"></label>'
+    . '<button class="btn btnPrimary" type="submit">➕ Criar cards de teste</button></form>';
+echo '</div></section>';
+
 // ---------- Nova automação ----------
 if ($showForm) {
-    $filtro = (string)($_GET['filtro'] ?? '[TESTE');
+    $filtro = (string)($_GET['filtro'] ?? $defaultFilter);
     $multi = count(array_filter($preview, static fn($p) => $p['sub_request_id'] > 0));
     $cards = count(array_unique(array_column($preview, 'demand_id')));
     echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Nova automação</div>';
