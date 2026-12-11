@@ -27,6 +27,21 @@ try {
             ? 'Pronto: a captação em grupo agora sai pela extensão do WhatsApp. Confira se a URL e o token estão na extensão.'
             : 'Pronto: a captação em grupo voltou a sair pela GOWA.');
     }
+    if ($action === 'limits') {
+        wa_ext_limits_save(is_array($_POST['lim'] ?? null) ? $_POST['lim'] : []);
+        audit_log('update', 'admin_settings', 'wa_extension.limit', null, wa_ext_limits());
+        $back('success', 'Limites salvos. Valem a partir da próxima captação entregue à extensão.');
+    }
+    if ($action === 'release') {
+        $ph = wa_ext_phone((string)($_POST['phone'] ?? ''));
+        if ($ph === '') {
+            $back('error', 'Número inválido.');
+        }
+        $who = (string)(auth_user()['name'] ?? ('usuário #' . (int)auth_user_id()));
+        wa_ext_device_release($ph, $who);
+        audit_log('update', 'wa_extension_devices', $ph, ['suspenso' => true], ['suspenso' => false]);
+        $back('success', 'Número ' . $ph . ' liberado. Ele volta com aquecimento e com o intervalo mínimo antes da próxima captação.');
+    }
     if ($action === 'token') {
         wa_ext_token_regenerate();
         audit_log('update', 'admin_settings', 'wa_extension.token', null, ['regenerado' => true]);

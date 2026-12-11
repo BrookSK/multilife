@@ -24,10 +24,14 @@ declare(strict_types=1);
  * Contrato: extensão 0.6.0 (rotas claim/events/watch em api/wa-extension/).
  */
 
+require_once __DIR__ . '/wa_extension_safety.php';
+
 const WA_EXT_ONLINE_SECONDS = 60;          // sem claim há mais que isso = extensão offline
 const WA_EXT_REQUEUE_SECONDS = 900;        // tarefa entregue sem resultado: volta para a fila
 const WA_EXT_MAX_ATTEMPTS = 3;             // entregas antes de expirar
-const WA_EXT_PENDING_MAX_SECONDS = 43200;  // 12 h sem nenhuma extensão pegar: expira
+// 72 h na fila sem sair: expira. Com o ritmo e os tetos por número, esperar horas é normal;
+// número suspenso não conta (a tarefa espera a liberação).
+const WA_EXT_PENDING_MAX_SECONDS = 259200;
 const WA_EXT_OPEN_STATUSES = ['pendente', 'entregue', 'recebida', 'executando'];
 
 /** Captação em grupo pela extensão ligada? */
@@ -220,6 +224,7 @@ function wa_ext_ensure_schema(): bool
         if (function_exists('demand_dispatch_ensure_log_instance_column')) {
             demand_dispatch_ensure_log_instance_column();
         }
+        wa_ext_safety_ensure_schema();
         $ok = true;
     } catch (Throwable $e) {
         error_log('[WA_EXT] schema: ' . $e->getMessage());
@@ -608,8 +613,8 @@ function wa_ext_task_create(array $t): array
         return $existing;
     }
     db()->prepare('INSERT IGNORE INTO wa_extension_tasks
-            (task_id, type, purpose, card_id, sub_request_id, run_id, dispatch_log_id, group_id, user_id, cap_code, sender_phone, payload, status)
-            VALUES (:tid, :type, :purpose, :card, :sub, :run, :log, :grp, :uid, :cap, :sender, :payload, \'pendente\')')
+            (task_id, type, purpose, card_id, sub_request_id, run_id, dispatch_log_id, group_id, user_id, cap_code, sender_phone, payload, pool, status)
+            VALUES (:tid, :type, :purpose, :card, :sub, :run, :log, :grp, :uid, :cap, :sender, :payload, :pool, \'pendente\')')
         ->execute([
             'tid' => (string)$t['task_id'],
             'type' => (string)$t['type'],
@@ -623,42 +628,79 @@ function wa_ext_task_create(array $t): array
             'cap' => $t['cap_code'] ?? null,
             'sender' => ($t['sender_phone'] ?? '') !== '' ? (string)$t['sender_phone'] : null,
             'payload' => json_encode($t['payload'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'pool' => isset($t['pool']) ? json_encode(array_values((array)$t['pool'])) : null,
         ]);
     return (array)wa_ext_task((string)$t['task_id']);
 }
 
-/** Entrega UMA tarefa pendente deste número (atômico: UPDATE … WHERE status='pendente' + rowCount). */
-function wa_ext_claim(string $phone): ?array
+/**
+ * Entrega UMA tarefa deste número, respeitando suspensão, horário, ritmo e tetos
+ * (app/wa_extension_safety.php). Atômico: UPDATE … WHERE status='pendente' + rowCount.
+ * Sem tarefa: reason = empty | cooldown | cap_reached | number_suspended | off_hours.
+ *
+ * @return array{task:?array, reason:string, retry_after:?string}
+ */
+function wa_ext_claim(string $phone): array
 {
-    $pick = db()->prepare("SELECT id FROM wa_extension_tasks
+    $none = static fn(string $reason, int $wait = 0) => ['task' => null, 'reason' => $reason, 'retry_after' => $wait > 0 ? gmdate('Y-m-d\TH:i:s\Z', time() + $wait) : null];
+    $gate = wa_ext_gate($phone, 'mensagem_grupo');
+    if (!$gate['ok']) {
+        return $none($gate['reason'], $gate['wait']);
+    }
+    $capGate = wa_ext_gate($phone, 'captacao');
+    $pick = db()->prepare("SELECT id, type FROM wa_extension_tasks
         WHERE status = 'pendente' AND (sender_phone = :p OR sender_phone IS NULL OR sender_phone = '')
-        ORDER BY (sender_phone = :p2) DESC, id ASC LIMIT 1");
+          AND (not_before IS NULL OR not_before <= NOW())
+          " . ($capGate['ok'] ? '' : "AND type <> 'captacao'") . "
+        ORDER BY (type = 'mensagem_grupo') DESC, (sender_phone = :p2) DESC, id ASC LIMIT 1");
     $take = db()->prepare("UPDATE wa_extension_tasks
-        SET status = 'entregue', claimed_by_phone = :p, claimed_at = NOW(), attempts = attempts + 1
+        SET status = 'entregue', claimed_by_phone = :p, claimed_at = NOW(), attempts = attempts + 1, payload = :pl, new_group = :ng, adds_count = :ad
         WHERE id = :id AND status = 'pendente'");
     for ($i = 0; $i < 5; $i++) {
         $pick->execute(['p' => $phone, 'p2' => $phone]);
-        $id = (int)($pick->fetchColumn() ?: 0);
-        if ($id <= 0) {
-            return null;
-        }
-        $take->execute(['p' => $phone, 'id' => $id]);
-        if ($take->rowCount() === 1) {
-            $st = db()->prepare('SELECT * FROM wa_extension_tasks WHERE id = ?');
-            $st->execute([$id]);
-            $row = $st->fetch(PDO::FETCH_ASSOC);
-            $payload = json_decode((string)($row['payload'] ?? ''), true);
-            if (!is_array($payload)) {
-                db()->prepare("UPDATE wa_extension_tasks SET status = 'falhou', error = 'payload inválido' WHERE id = ?")->execute([$id]);
-                continue;
+        $cand = $pick->fetch(PDO::FETCH_ASSOC);
+        if (!$cand) {
+            if (!$capGate['ok']) {
+                $waiting = db()->prepare("SELECT 1 FROM wa_extension_tasks WHERE status = 'pendente' AND type = 'captacao'
+                    AND (sender_phone = ? OR sender_phone IS NULL OR sender_phone = '') LIMIT 1");
+                $waiting->execute([$phone]);
+                if ($waiting->fetchColumn()) {
+                    return $none($capGate['reason'], $capGate['wait']);
+                }
             }
-            if ((int)($row['run_id'] ?? 0) > 0) {
-                demand_dispatch_run_set_phase((int)$row['run_id'], 'starting', 'A extensão do WhatsApp (' . $phone . ') pegou a captação...');
-            }
-            return $payload;
+            return $none('empty');
         }
+        $id = (int)$cand['id'];
+        $st = db()->prepare('SELECT * FROM wa_extension_tasks WHERE id = ?');
+        $st->execute([$id]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if (!is_array(json_decode((string)($row['payload'] ?? ''), true))) {
+            db()->prepare("UPDATE wa_extension_tasks SET status = 'falhou', error = 'payload inválido' WHERE id = ?")->execute([$id]);
+            continue;
+        }
+        $payload = wa_ext_payload_for_claim($row, $phone);
+        $isCap = (string)$row['type'] === 'captacao';
+        $take->execute([
+            'p' => $phone, 'id' => $id,
+            'pl' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'ng' => $isCap ? (empty($payload['group']['gid']) ? 1 : 0) : null,
+            'ad' => $isCap ? count((array)($payload['professionals'] ?? [])) : null,
+        ]);
+        if ($take->rowCount() !== 1) {
+            continue;
+        }
+        if ($isCap) {
+            // Próxima captação deste número só depois do intervalo sorteado (do início desta).
+            $gap = random_int(wa_ext_limit('gap_min_sec'), max(wa_ext_limit('gap_min_sec'), wa_ext_limit('gap_max_sec')));
+            db()->prepare('UPDATE wa_extension_devices SET next_task_at = DATE_ADD(NOW(), INTERVAL ? SECOND), warmup_started_at = COALESCE(warmup_started_at, NOW()) WHERE phone = ?')
+                ->execute([$gap, $phone]);
+        }
+        if ((int)($row['run_id'] ?? 0) > 0) {
+            demand_dispatch_run_set_phase((int)$row['run_id'], 'starting', 'A extensão do WhatsApp (' . $phone . ') pegou a captação...');
+        }
+        return ['task' => $payload, 'reason' => '', 'retry_after' => null];
     }
-    return null;
+    return $none('empty');
 }
 
 function wa_ext_run_phase_for(string $extPhase): string
@@ -676,6 +718,10 @@ function wa_ext_waiting_message(string $senderPhone): string
 {
     $s = wa_ext_device_state($senderPhone);
     $who = $senderPhone !== '' ? ' do número ' . $senderPhone : '';
+    $gate = wa_ext_gate($s['known'] ? $s['phone'] : $senderPhone, 'captacao');
+    if (!$gate['ok']) {
+        return $gate['message'];
+    }
     if ($s['online']) {
         return 'Aguardando a extensão do WhatsApp' . $who . ' pegar a captação...';
     }
@@ -748,7 +794,7 @@ function wa_ext_dispatch_from_worker(array $c): array
         $teamKeys = [];
         $admins = [];
         foreach ((array)($c['team'] ?? []) as $p) {
-            $n = wa_ext_phone((string)$p);
+            $n = wa_ext_phone_treated((string)$p);
             $k = $n !== '' ? wa_ext_key($n) : '';
             if ($k === '' || isset($teamKeys[$k])) {
                 continue;
@@ -761,7 +807,8 @@ function wa_ext_dispatch_from_worker(array $c): array
         $pros = [];
         $seen = [];
         foreach ((array)($c['phones'] ?? []) as $p) {
-            $n = wa_ext_phone((string)$p);
+            // Número já tratado (55 + DDD + 9º dígito): a extensão não consulta o WhatsApp.
+            $n = wa_ext_phone_treated((string)$p);
             $k = $n !== '' ? wa_ext_key($n) : '';
             if ($k === '' || isset($seen[$k]) || isset($teamKeys[$k]) || $k === $senderKey) {
                 continue;
@@ -774,7 +821,8 @@ function wa_ext_dispatch_from_worker(array $c): array
         }
 
         $cap = '#CAP' . $demandId . '-' . strtoupper(substr(bin2hex(random_bytes(6)), 0, 10));
-        $message = rtrim((string)$c['message']) . "\n\n" . $cap;
+        // Texto com pequenas variações entre grupos (o mesmo texto em muitos grupos pesa contra o número).
+        $message = rtrim(wa_ext_message_variant((string)$c['message'])) . "\n\n" . $cap;
         $inst = $sender !== '' ? wa_ext_instance_for_phone($sender) : '';
         db()->prepare("INSERT INTO demand_dispatch_logs (demand_id, group_id, dispatched_by_user_id, message, capture_token, dispatch_status, via, sender_phone, instance_name)
                        VALUES (:did, :gid, :uid, :msg, :tok, 'queued', 'extensao', :sender, :inst)")
@@ -797,22 +845,25 @@ function wa_ext_dispatch_from_worker(array $c): array
             'card_id' => $demandId,
             'cap_code' => $cap,
             'group' => $groupPayload,
+            // Montados de novo na entrega (wa_ext_payload_for_claim): só quem falta no grupo,
+            // no máximo people_per_task, já tratados (verified) e com o controle de convites.
             'professionals' => $pros,
             'admins' => $admins,
             'message' => $message,
             'options' => [
                 'close_to_admins' => true,
                 'invite_missing' => true,
-                'invite_text' => 'Olá! Não consegui te adicionar automaticamente ao grupo "{grupo}" da MultiLife Care. Entre por este convite: {link}',
-                'create_batch' => 20,
-                'add_batch' => 50,
-                'add_delay_ms' => 2000,
+                'skip_lookup' => true,
+                'invite_text' => wa_ext_invite_text_variant(),
+                'create_batch' => min(10, wa_ext_limit('people_per_task')),
+                'add_batch' => min(10, wa_ext_limit('people_per_task')),
+                'add_delay_ms' => wa_ext_limit('action_min_ms'),
             ],
         ];
         wa_ext_task_create([
             'task_id' => $taskId, 'type' => 'captacao', 'card_id' => $demandId, 'sub_request_id' => $subId, 'run_id' => $runId,
             'dispatch_log_id' => $logId, 'group_id' => $groupId, 'user_id' => $c['user_id'] ?? null, 'cap_code' => $cap,
-            'sender_phone' => $sender, 'payload' => $payload,
+            'sender_phone' => $sender, 'payload' => $payload, 'pool' => $pros,
         ]);
     } finally {
         if ($locked) {
@@ -962,6 +1013,20 @@ function wa_ext_handle_event(array $env): void
         case 'group_reaction':
             $GLOBALS['__wa_ext_last_reaction'] = wa_ext_handle_reaction($data, $phone);
             return;
+        case 'account_restricted':
+            // Freio de emergência da extensão: o número para até alguém liberar.
+            wa_ext_device_suspend($phone, (string)($data['code'] ?? 'account_restricted'), (string)($data['paused_until'] ?? ''), (string)($data['task_id'] ?? ($env['task_id'] ?? '')));
+            return;
+        case 'limit_reached':
+            // Teto local da extensão (groups_hour, groups_day, invites_day): espera até "until".
+            $until = ($data['until'] ?? '') !== '' ? strtotime((string)$data['until']) : false;
+            $secs = $until ? max(60, $until - time()) : 3600;
+            db()->prepare('UPDATE wa_extension_devices SET limit_until = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE phone = ?')->execute([min($secs, 172800), $phone]);
+            wa_event_log('warn', 'captacao', 'extensao_teto', ['summary' => 'A extensão do número ' . $phone . ' chegou no teto ' . (string)($data['kind'] ?? '') . '; espera até ' . (string)($data['until'] ?? '')]);
+            return;
+        case 'resumed_manually':
+            wa_ext_device_release($phone, 'painel da extensão' . (($data['by'] ?? '') !== '' ? ' (' . $data['by'] . ')' : ''));
+            return;
         default:
             // group_registered, ping, message_sent: só ficam registrados.
             return;
@@ -991,6 +1056,32 @@ function wa_ext_handle_result(array $task, array $data, string $envPhone): void
     $sender = wa_ext_phone((string)($data['sender_phone'] ?? '')) ?: $envPhone;
     $code = (string)($data['error_code'] ?? '');
     $err = (string)($data['error'] ?? '');
+    // Membros, convites, ids que funcionaram, consultas feitas (lookups) e se criou grupo.
+    try {
+        wa_ext_record_result($task, $data, $sender);
+    } catch (Throwable $e) {
+        error_log('[WA_EXT] registro do resultado: ' . $e->getMessage());
+    }
+    // FREIO: o WhatsApp avisou limite/restrição. O número para (liberação manual) e a tarefa
+    // volta para a fila; não conta como falha do card.
+    $limitCode = !$ok ? wa_ext_limit_code($data) : '';
+    if ($limitCode !== '') {
+        $retry = ($data['retry_after'] ?? '') !== '' ? strtotime((string)$data['retry_after']) : false;
+        db()->prepare("UPDATE wa_extension_tasks SET status = 'pendente', phase = NULL, wa_error_code = ?, error_code = ?, error = ?,
+                       not_before = " . ($retry ? 'DATE_ADD(NOW(), INTERVAL ? SECOND)' : 'NULL') . ", result = ? WHERE id = ?")
+            ->execute(array_merge(
+                [mb_substr($limitCode, 0, 60), mb_substr($code !== '' ? $code : 'limite', 0, 40), mb_substr($err, 0, 500)],
+                $retry ? [max(60, $retry - time())] : [],
+                [json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), (int)$task['id']]
+            ));
+        wa_ext_device_suspend($sender, $limitCode, (string)($data['retry_after'] ?? ''), (string)$task['task_id']);
+        if ((string)$task['type'] === 'captacao') {
+            demand_dispatch_run_finish((int)($task['run_id'] ?? 0), 'failed',
+                'Captação ainda NÃO enviada: o WhatsApp avisou limite no número ' . $sender . ' (' . $limitCode . '). O número foi parado por segurança e a captação '
+                . 'continua na fila: ela sai sozinha depois que alguém liberar o número em Configurações → Extensão do WhatsApp.', 0, 1);
+        }
+        return;
+    }
     db()->prepare('UPDATE wa_extension_tasks SET status = ?, result = ?, error_code = ?, error = ?, finished_at = NOW(), phase = NULL WHERE id = ?')
         ->execute([
             $ok ? 'concluida' : 'falhou',
@@ -1380,14 +1471,16 @@ function wa_ext_tick(): void
     db()->prepare("UPDATE wa_extension_tasks SET status = 'pendente', phase = NULL
                    WHERE status IN ('entregue','recebida','executando') AND attempts < ? AND updated_at < DATE_SUB(NOW(), INTERVAL $req SECOND)")
         ->execute([WA_EXT_MAX_ATTEMPTS]);
-    $expire = db()->prepare("SELECT * FROM wa_extension_tasks
-        WHERE (status IN ('entregue','recebida','executando') AND attempts >= ? AND updated_at < DATE_SUB(NOW(), INTERVAL $req SECOND))
-           OR (status = 'pendente' AND created_at < DATE_SUB(NOW(), INTERVAL " . WA_EXT_PENDING_MAX_SECONDS . " SECOND))
+    $expire = db()->prepare("SELECT t.* FROM wa_extension_tasks t
+        LEFT JOIN wa_extension_devices d ON d.phone = t.sender_phone
+        WHERE (t.status IN ('entregue','recebida','executando') AND t.attempts >= ? AND t.updated_at < DATE_SUB(NOW(), INTERVAL $req SECOND))
+           OR (t.status = 'pendente' AND d.suspended_at IS NULL
+               AND COALESCE(t.not_before, t.created_at) < DATE_SUB(NOW(), INTERVAL " . WA_EXT_PENDING_MAX_SECONDS . " SECOND))
         LIMIT 50");
     $expire->execute([WA_EXT_MAX_ATTEMPTS]);
     foreach ($expire->fetchAll(PDO::FETCH_ASSOC) as $t) {
         $why = (string)$t['status'] === 'pendente'
-            ? 'Nenhuma extensão do WhatsApp pegou a tarefa em 12 horas.'
+            ? 'Nenhuma extensão do WhatsApp pegou a tarefa em 72 horas.'
             : 'A extensão pegou a tarefa ' . (int)$t['attempts'] . ' vezes e não devolveu o resultado.';
         $upd = db()->prepare("UPDATE wa_extension_tasks SET status = 'expirada', error = ?, finished_at = NOW() WHERE id = ? AND status = ?");
         $upd->execute([$why, (int)$t['id'], (string)$t['status']]);
@@ -1472,7 +1565,17 @@ function wa_ext_simulate(string $action, string $taskId, array $o = []): string
     switch ($action) {
         case 'claim':
             $got = wa_ext_claim($phone);
-            return $got ? 'Claim do número ' . $phone . ' entregou a tarefa ' . ($got['task_id'] ?? '?') . '.' : 'Claim do número ' . $phone . ': nenhuma tarefa pendente para ele.';
+            if ($got['task']) {
+                $pl = (array)$got['task']['professionals'];
+                return 'Claim do número ' . $phone . ' entregou a tarefa ' . ($got['task']['task_id'] ?? '?') . ' com ' . count($pl) . ' profissional(is) já tratados'
+                    . ' (' . count(array_filter($pl, static fn($x) => is_array($x) && !empty($x['verified']))) . ' com verified, convites liberados: ' . (int)($got['task']['options']['max_invites'] ?? 0) . ').';
+            }
+            $why = ['empty' => 'nenhuma tarefa na fila para ele', 'cooldown' => 'intervalo de segurança entre captações', 'cap_reached' => 'teto de hora/dia atingido',
+                'number_suspended' => 'número parado depois de aviso de limite', 'off_hours' => 'fora do horário de envio'][$got['reason']] ?? $got['reason'];
+            return 'Claim do número ' . $phone . ': sem tarefa (' . $why . ')' . ($got['retry_after'] ? ', volta em ' . $got['retry_after'] : '') . '.';
+        case 'limit':
+            return $send('task_result', $base + ['ok' => false, 'type' => (string)$task['type'], 'error_code' => 'create_failed', 'error' => 'rate-overlimit',
+                'wa_error_code' => 'rate-overlimit', 'retry_later' => true, 'failed_phase' => 'criando_grupo', 'sender_phone' => $phone, 'lookups' => 0]);
         case 'received':
             return $send('task_received', $base + ['type' => (string)$task['type'], 'group_name' => (string)($payload['group']['name'] ?? ''), 'professionals' => count((array)($payload['professionals'] ?? []))]);
         case 'progress':
@@ -1490,7 +1593,7 @@ function wa_ext_simulate(string $action, string $taskId, array $o = []): string
                 $gid = '120363' . random_int(100000, 999999) . random_int(100000, 999999) . '@g.us';
                 $ref = 'GRP-' . strtoupper(substr(bin2hex(random_bytes(4)), 0, 8));
             }
-            $pros = array_values((array)($payload['professionals'] ?? []));
+            $pros = array_values(array_map(static fn($x) => is_array($x) ? (string)($x['phone'] ?? '') : (string)$x, (array)($payload['professionals'] ?? [])));
             $out = count($pros) > 1 ? [array_pop($pros)] : [];
             $msgId = $msgId !== '' ? $msgId : 'true_' . $gid . '_3EB0SIM' . strtoupper(bin2hex(random_bytes(6))) . '_' . $phone . '@c.us';
             return $send('task_result', $base + [
@@ -1502,6 +1605,7 @@ function wa_ext_simulate(string $action, string $taskId, array $o = []): string
                 'members' => ['professionals_total' => count($pros) + count($out), 'in_group' => $pros, 'not_in_group' => $out, 'without_whatsapp' => [], 'group_size' => count($pros) + 1],
                 'invites' => array_map(static fn($p) => ['phone' => $p, 'sent' => true, 'skipped' => false, 'reason' => null, 'link' => 'https://chat.whatsapp.com/SIMULACAO', 'error' => null], $out),
                 'admins' => ['promoted' => 0, 'already' => 1, 'not_in_group' => []],
+                'lookups' => 0, 'resolved_ids' => [],
                 'finished_at' => $now,
             ], 'result|' . $task['task_id']);
         case 'ack_fail':

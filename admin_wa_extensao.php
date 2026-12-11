@@ -56,6 +56,11 @@ echo '<style>
 .xMode{display:flex !important;flex-direction:row !important;gap:8px;align-items:flex-start;font-weight:600 !important;border:1px solid hsl(var(--border));border-radius:10px;padding:10px 12px;cursor:pointer;flex:1 1 260px}
 .xMode input{width:18px !important;height:18px;flex:0 0 18px;margin:2px 0 0 !important}
 .xSimGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+.xLimGrid{align-items:start;row-gap:16px}
+.xLim{align-content:start;gap:6px !important}
+.xLimT{font-size:14px;line-height:1.3;min-height:2.6em;display:flex;align-items:flex-end}
+.xLim input{width:100%;min-width:0}
+@media (max-width:420px){.xLimGrid{grid-template-columns:1fr 1fr}.xLimT{font-size:13px;min-height:3.9em}}
 @media (max-width:760px){
   .xTable thead{display:none}
   .xTable,.xTable tbody,.xTable tr,.xTable td{display:block;width:100%}
@@ -94,18 +99,72 @@ echo '<div class="xSmall">Rotas: <code>POST ' . h($baseUrl) . '/claim</code>, <c
     . 'O token vai em <code>Authorization: Bearer</code> ou <code>X-Wa-Token</code>.</div>';
 echo '</div></section>';
 
+// ---------- Segurança do número (ritmo e tetos) ----------
+$lim = wa_ext_limits();
+echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:4px">Segurança do número (ritmo e tetos)</div>';
+echo '<div class="xMuted" style="margin-bottom:12px">O WhatsApp restringe o número quando vê muitos grupos e convites em pouco tempo. O sistema só entrega uma captação nova à extensão depois do intervalo sorteado abaixo '
+    . '(contado do início de uma captação até a seguinte), respeita os tetos por hora e por dia, envia os números já tratados (a extensão não consulta o WhatsApp) e, '
+    . 'ao primeiro aviso de limite do WhatsApp, para o número até alguém liberar aqui. O WhatsApp não publica os limites: estes valores são um ponto de partida.</div>';
+$fields = [
+    ['gap_min_sec', 'Intervalo mínimo entre captações (segundos)', '120 = 2 min'],
+    ['gap_max_sec', 'Intervalo máximo entre captações (segundos)', '600 = 10 min; o sistema sorteia entre os dois'],
+    ['groups_hour', 'Grupos criados por hora', ''],
+    ['groups_day', 'Grupos criados por dia (24 h)', 'Comece com 15 e suba aos poucos (30 foi o máximo testado)'],
+    ['people_per_task', 'Pessoas por captação', 'Criação + adição; não passe de 10'],
+    ['adds_day', 'Pessoas colocadas em grupos por dia', ''],
+    ['invites_day', 'Convites no privado por dia', ''],
+    ['invite_person_days', 'Mesma pessoa recebe convite a cada (dias)', 'Vale para qualquer grupo'],
+    ['action_min_ms', 'Pausa mínima entre ações da tarefa (ms)', 'Adicionar, convidar, enviar'],
+    ['action_max_ms', 'Pausa máxima entre ações da tarefa (ms)', ''],
+    ['hour_start', 'Início do horário de envio (hora, Brasília)', ''],
+    ['hour_end', 'Fim do horário de envio (hora, Brasília)', ''],
+    ['suspend_hours', 'Espera sugerida depois de restrição (horas)', 'O número só volta quando alguém liberar'],
+];
+echo '<form method="post" action="/admin_wa_extensao_post.php" style="display:grid;gap:12px"><input type="hidden" name="action" value="limits">';
+echo '<div class="xSimGrid xLimGrid">';
+foreach ($fields as [$k, $label, $help]) {
+    echo '<label class="xLim"><span class="xLimT">' . h($label) . '</span><input type="number" name="lim[' . h($k) . ']" value="' . (int)$lim[$k] . '">'
+        . ($help !== '' ? '<span class="helpText" style="margin-top:0">' . h($help) . '</span>' : '') . '</label>';
+}
+echo '</div>';
+echo '<label class="xMode"><input type="checkbox" name="lim[warmup]" value="1"' . ($lim['warmup'] ? ' checked' : '') . '><span>Aquecimento do número'
+    . '<span class="xSmall" style="display:block;font-weight:400">Número novo ou liberado depois de restrição: dias 1 e 2 até 5 grupos, dias 3 a 5 até 10, depois o teto do dia.</span></span></label>';
+echo '<div class="xRow"><button class="btn btnPrimary" type="submit" style="width:auto">Salvar limites</button></div>';
+echo '</form></section>';
+
 // ---------- Números ----------
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Extensões que já falaram com o sistema</div>';
 if (!$devices) {
     echo '<div class="xMuted">Nenhuma ainda. Depois de configurar a URL e o token na extensão, o número aparece aqui em poucos segundos.</div>';
 } else {
-    echo '<div style="overflow-x:auto"><table class="xTable"><thead><tr><th>Número</th><th>Situação</th><th>Último contato</th><th>Mesmo número no sistema</th><th>Versão</th></tr></thead><tbody>';
+    echo '<div style="overflow-x:auto"><table class="xTable"><thead><tr><th>Número</th><th>Situação</th><th>Segurança do número</th><th>Último contato</th><th>Mesmo número no sistema</th><th>Versão</th></tr></thead><tbody>';
     foreach ($devices as $d) {
         $on = !empty($d['online']);
         $tag = $on ? '<span class="xTag xOk">Online</span>' : ((int)$d['wa_ready'] === 0 && (int)$d['idle_s'] <= WA_EXT_ONLINE_SECONDS
             ? '<span class="xTag xWait">WhatsApp Web carregando</span>' : '<span class="xTag xBad">Extensão offline</span>');
+        $dev = wa_ext_device_row((string)$d['phone']) ?? [];
+        $cnt = wa_ext_counters((string)$d['phone']);
+        $gate = wa_ext_gate((string)$d['phone'], 'captacao');
+        $safe = '';
+        if (!empty($dev['suspended_at'])) {
+            $safe .= '<span class="xTag xBad">Parado por limite do WhatsApp</span><div class="xSmall" style="color:#b91c1c">' . h((string)($dev['suspended_reason'] ?? ''))
+                . ' · desde ' . h((string)$dev['suspended_at']) . ' · sugerido liberar a partir de ' . h((string)($dev['suspended_until'] ?? '')) . '</div>'
+                . '<form method="post" action="/admin_wa_extensao_post.php" style="margin-top:6px" onsubmit="return confirm(\'Liberar o número ' . h((string)$d['phone']) . '? '
+                . ((int)($dev['suspended_s'] ?? 0) > 0 ? 'Ainda não passaram as ' . wa_ext_limit('suspend_hours') . ' h sugeridas. ' : '')
+                . 'Ele volta com aquecimento (poucos grupos por dia) e com a pausa mínima antes da próxima captação.\')">'
+                . '<input type="hidden" name="action" value="release"><input type="hidden" name="phone" value="' . h((string)$d['phone']) . '">'
+                . '<button class="btn" type="submit" style="width:auto;font-size:12px;padding:4px 10px">Liberar o número</button></form>';
+        } elseif (!$gate['ok']) {
+            $safe .= '<span class="xTag xWait">' . h(['cooldown' => 'Intervalo de segurança', 'cap_reached' => 'Teto atingido', 'off_hours' => 'Fora do horário', 'number_suspended' => 'Pausado'][$gate['reason']] ?? $gate['reason']) . '</span>'
+                . '<div class="xSmall">' . h($gate['message']) . '</div>';
+        } else {
+            $safe .= '<span class="xTag xOk">Pode captar</span>';
+        }
+        $safe .= '<div class="xSmall">24 h: ' . (int)$cnt['groups_day'] . '/' . wa_ext_groups_day_cap($dev ?: null) . ' grupos · ' . (int)$cnt['adds_day'] . '/' . wa_ext_limit('adds_day') . ' pessoas · '
+            . (int)$cnt['invites_day'] . '/' . wa_ext_limit('invites_day') . ' convites · última hora: ' . (int)$cnt['groups_hour'] . '/' . wa_ext_limit('groups_hour') . ' grupos</div>';
         echo '<tr><td data-l="Número"><strong>' . h((string)$d['phone']) . '</strong></td>'
             . '<td data-l="Situação">' . $tag . '</td>'
+            . '<td data-l="Segurança">' . $safe . '</td>'
             . '<td data-l="Último contato">' . h((string)($d['last_claim_at'] ?? '—')) . ($d['idle_s'] !== null ? '<div class="xSmall">há ' . (int)$d['idle_s'] . ' s</div>' : '') . '</td>'
             . '<td data-l="No sistema">' . ((string)$d['instance_name'] !== '' ? h((string)$d['instance_name']) . '<div class="xSmall">o reloginho abre a conversa por este WhatsApp</div>' : '<span class="xTag xGray">Não conectado no sistema</span><div class="xSmall">a conversa abre pelo WhatsApp do atendente</div>') . '</td>'
             . '<td data-l="Versão">' . h((string)($d['version'] ?? '')) . '</td></tr>';
@@ -136,6 +195,7 @@ if ($simTask) {
     $sb('result_ok', '5. Resultado: enviado', 'btnPrimary');
     $sb('result_error', '5b. Resultado: erro "não sou admin"');
     $sb('ack_fail', 'WhatsApp recusou depois (ack -1)');
+    $sb('limit', 'WhatsApp avisou limite (rate-overlimit)');
     $sb('duplicate', 'Repetir o mesmo resultado (event_id igual)');
     echo '</div>';
     if ((string)$simTask['type'] === 'captacao') {
@@ -171,6 +231,8 @@ if (!$tasks) {
             . '<td data-l="Situação"><span class="xTag ' . $stCls . '">' . h($stTxt) . '</span>'
             . ((string)($t['phase'] ?? '') !== '' ? '<div class="xSmall">fase: ' . h((string)$t['phase']) . '</div>' : '')
             . ((int)$t['attempts'] > 1 ? '<div class="xSmall">' . (int)$t['attempts'] . ' entregas</div>' : '')
+            . ($t['adds_count'] !== null ? '<div class="xSmall">' . (int)$t['adds_count'] . ' pessoa(s) nesta entrega' . ($t['lookups'] !== null ? ' · ' . (int)$t['lookups'] . ' consulta(s) ao WhatsApp' : '') . '</div>' : '')
+            . ((string)($t['wa_error_code'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">aviso de limite: ' . h((string)$t['wa_error_code']) . ' (na fila até liberar o número)</div>' : '')
             . ((string)($t['error'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">' . h(mb_strimwidth((string)($t['error_code'] ? $t['error_code'] . ': ' : '') . (string)$t['error'], 0, 200, '…')) . '</div>' : '') . '</td>'
             . '<td data-l="Criada">' . h((string)$t['created_at']) . '</td>'
             . '<td class="xNo" data-l="Teste"><a class="btn" style="font-size:12px;padding:4px 10px" href="/admin_wa_extensao.php?sim=' . h(rawurlencode((string)$t['task_id'])) . '#sim">Testar</a></td></tr>';
