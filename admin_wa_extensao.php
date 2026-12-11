@@ -79,6 +79,22 @@ echo '<div class="xMuted" style="max-width:860px;margin-top:6px">Com a extensão
 echo '<div class="xRow"><a class="btn" href="/admin_settings.php">← Configurações</a><a class="btn" href="/admin_captacao_automatica.php">🤖 Captação automática</a></div>';
 echo '</div></section>';
 
+// ---------- Alerta: número suspenso por restrição do WhatsApp ----------
+foreach ($devices as $d) {
+    $dv = wa_ext_device_row((string)$d['phone']) ?? [];
+    if (empty($dv['suspended_at'])) {
+        continue;
+    }
+    $nPend = db()->prepare("SELECT COUNT(*) FROM wa_extension_tasks WHERE status = 'pendente' AND (sender_phone = ? OR claimed_by_phone = ?)");
+    $nPend->execute([(string)$d['phone'], (string)$d['phone']]);
+    echo '<section class="card col12" style="border:2px solid #fca5a5;background:#fef2f2">'
+        . '<div style="font-weight:800;font-size:16px;color:#991b1b">⛔ Número ' . h((string)$d['phone']) . ' suspenso por restrição do WhatsApp</div>'
+        . '<div class="xMuted" style="margin-top:6px;color:#7f1d1d">Motivo: <strong>' . h((string)($dv['suspended_reason'] ?? '')) . '</strong> · desde ' . h((string)$dv['suspended_at'])
+        . ' · sugerido liberar a partir de ' . h((string)($dv['suspended_until'] ?? '')) . '. ' . (int)$nPend->fetchColumn() . ' tarefa(s) deste número esperando na fila (adiadas, não contam como falha).</div>'
+        . '<div class="xMuted" style="margin-top:6px;color:#7f1d1d">Libere no painel da extensão (⚙ → liberar), de preferência depois de ' . wa_ext_limit('suspend_hours') . ' h: o sistema libera junto. '
+        . 'Se a extensão já foi liberada e o número continua aqui, use "Liberar o número" na lista de extensões abaixo. Ele volta com aquecimento (poucos grupos por dia).</div></section>';
+}
+
 // ---------- Configuração ----------
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Como a captação em grupo sai</div>';
 echo '<form method="post" action="/admin_wa_extensao_post.php" style="display:grid;gap:12px"><input type="hidden" name="action" value="mode">';
@@ -102,12 +118,16 @@ echo '</div></section>';
 // ---------- Segurança do número (ritmo e tetos) ----------
 $lim = wa_ext_limits();
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:4px">Segurança do número (ritmo e tetos)</div>';
-echo '<div class="xMuted" style="margin-bottom:12px">O WhatsApp restringe o número quando vê muitos grupos e convites em pouco tempo. O sistema só entrega uma captação nova à extensão depois do intervalo sorteado abaixo '
-    . '(contado do início de uma captação até a seguinte), respeita os tetos por hora e por dia, envia os números já tratados (a extensão não consulta o WhatsApp) e, '
-    . 'ao primeiro aviso de limite do WhatsApp, para o número até alguém liberar aqui. O WhatsApp não publica os limites: estes valores são um ponto de partida.</div>';
+echo '<div class="xMuted" style="margin-bottom:12px">O WhatsApp restringe o número quando vê muitos grupos e convites em pouco tempo. O sistema entrega uma tarefa por vez a cada número. Captação que cria grupo novo só sai depois do intervalo sorteado abaixo '
+    . '(contado do início de um grupo novo até o seguinte); captação em grupo que já existe e finalização esperam só a pausa entre tarefas, sorteada de novo a cada tarefa (nunca um intervalo fixo). '
+    . 'O sistema respeita os tetos por hora e por dia, envia os números já tratados (a extensão não consulta o WhatsApp) e, '
+    . 'ao primeiro aviso de limite do WhatsApp, suspende o número até alguém liberar. A extensão aplica as mesmas regras como segunda trava. '
+    . 'O WhatsApp não publica os limites: estes valores são um ponto de partida.</div>';
 $fields = [
-    ['gap_min_sec', 'Intervalo mínimo entre captações (segundos)', '120 = 2 min'],
-    ['gap_max_sec', 'Intervalo máximo entre captações (segundos)', '600 = 10 min; o sistema sorteia entre os dois'],
+    ['gap_min_sec', 'Intervalo mínimo entre grupos novos (segundos)', '120 = 2 min'],
+    ['gap_max_sec', 'Intervalo máximo entre grupos novos (segundos)', '600 = 10 min; o sistema sorteia entre os dois'],
+    ['task_gap_min_sec', 'Pausa mínima entre tarefas do número (segundos)', 'Nunca abaixo de 30'],
+    ['task_gap_max_sec', 'Pausa máxima entre tarefas do número (segundos)', 'Sorteada a cada tarefa; pelo menos 30 s acima da mínima'],
     ['groups_hour', 'Grupos criados por hora', ''],
     ['groups_day', 'Grupos criados por dia (24 h)', 'Comece com 15 e suba aos poucos (30 foi o máximo testado)'],
     ['people_per_task', 'Pessoas por captação', 'Criação + adição; não passe de 10'],
@@ -147,7 +167,7 @@ if (!$devices) {
         $gate = wa_ext_gate((string)$d['phone'], 'captacao');
         $safe = '';
         if (!empty($dev['suspended_at'])) {
-            $safe .= '<span class="xTag xBad">Parado por limite do WhatsApp</span><div class="xSmall" style="color:#b91c1c">' . h((string)($dev['suspended_reason'] ?? ''))
+            $safe .= '<span class="xTag xBad">Suspenso por restrição do WhatsApp</span><div class="xSmall" style="color:#b91c1c">' . h((string)($dev['suspended_reason'] ?? ''))
                 . ' · desde ' . h((string)$dev['suspended_at']) . ' · sugerido liberar a partir de ' . h((string)($dev['suspended_until'] ?? '')) . '</div>'
                 . '<form method="post" action="/admin_wa_extensao_post.php" style="margin-top:6px" onsubmit="return confirm(\'Liberar o número ' . h((string)$d['phone']) . '? '
                 . ((int)($dev['suspended_s'] ?? 0) > 0 ? 'Ainda não passaram as ' . wa_ext_limit('suspend_hours') . ' h sugeridas. ' : '')
@@ -160,8 +180,19 @@ if (!$devices) {
         } else {
             $safe .= '<span class="xTag xOk">Pode captar</span>';
         }
-        $safe .= '<div class="xSmall">24 h: ' . (int)$cnt['groups_day'] . '/' . wa_ext_groups_day_cap($dev ?: null) . ' grupos · ' . (int)$cnt['adds_day'] . '/' . wa_ext_limit('adds_day') . ' pessoas · '
+        $safe .= '<div class="xSmall">24 h: ' . (int)$cnt['groups_day'] . '/' . wa_ext_groups_day_cap($dev ?: null) . ' grupos novos · ' . (int)$cnt['adds_day'] . '/' . wa_ext_limit('adds_day') . ' pessoas · '
             . (int)$cnt['invites_day'] . '/' . wa_ext_limit('invites_day') . ' convites · última hora: ' . (int)$cnt['groups_hour'] . '/' . wa_ext_limit('groups_hour') . ' grupos</div>';
+        $cool = max((int)($dev['cooldown_s'] ?? 0), (int)($dev['ext_create_s'] ?? 0));
+        $pauseS = wa_ext_task_pause($dev ?: null);
+        $safe .= '<div class="xSmall">Próxima tarefa a partir de: <strong>' . h($pauseS > 0 ? wa_ext_when($pauseS) . ' (Brasília)' : 'agora') . '</strong>'
+            . ((string)($dev['recent_gaps'] ?? '') !== '' ? ' · últimas pausas sorteadas: ' . h(str_replace(',', ' s, ', (string)$dev['recent_gaps'])) . ' s' : '') . '</div>';
+        $safe .= '<div class="xSmall">Próximo grupo novo a partir de: <strong>' . h(max($cool, $pauseS) > 0 ? wa_ext_when(max($cool, $pauseS)) . ' (Brasília)' : 'agora') . '</strong></div>';
+        if ((string)($dev['ext_reason'] ?? '') !== '') {
+            $extWhy = ['paused' => 'pausada (restrição, só volta com liberação manual)', 'cap_reached' => 'teto local atingido', 'cooldown' => 'intervalo entre grupos novos',
+                'outside_hours' => 'fora do horário', 'disabled' => 'processamento desligado no painel', 'task_gap' => 'pausa curta entre tarefas'][(string)$dev['ext_reason']] ?? (string)$dev['ext_reason'];
+            $untilTs = ($dev['ext_until'] ?? '') !== '' ? strtotime((string)$dev['ext_until']) : false;
+            $safe .= '<div class="xSmall">A extensão informa: ' . h($extWhy) . ($untilTs ? ' até ' . h(wa_ext_when($untilTs - time())) : '') . '</div>';
+        }
         echo '<tr><td data-l="Número"><strong>' . h((string)$d['phone']) . '</strong></td>'
             . '<td data-l="Situação">' . $tag . '</td>'
             . '<td data-l="Segurança">' . $safe . '</td>'
@@ -196,6 +227,8 @@ if ($simTask) {
     $sb('result_error', '5b. Resultado: erro "não sou admin"');
     $sb('ack_fail', 'WhatsApp recusou depois (ack -1)');
     $sb('limit', 'WhatsApp avisou limite (rate-overlimit)');
+    $sb('postpone', 'Extensão adiou (extension_unavailable)');
+    $sb('uncertain', 'Criação incerta (create_uncertain)');
     $sb('duplicate', 'Repetir o mesmo resultado (event_id igual)');
     echo '</div>';
     if ((string)$simTask['type'] === 'captacao') {
@@ -223,18 +256,25 @@ if (!$tasks) {
     echo '<div style="overflow-x:auto"><table class="xTable"><thead><tr><th>Tarefa</th><th>Card</th><th>Grupo</th><th>Número</th><th>Situação</th><th>Criada</th><th></th></tr></thead><tbody>';
     foreach ($tasks as $t) {
         [$stTxt, $stCls] = $statusTag[(string)$t['status']] ?? [(string)$t['status'], 'xGray'];
+        $postponed = (string)$t['status'] === 'pendente' && (string)($t['postponed_reason'] ?? '') !== '';
+        if ($postponed) {
+            [$stTxt, $stCls] = ['Adiada', 'xWait'];
+        }
         $kind = (string)$t['type'] === 'captacao' ? 'Captação' : ((string)$t['purpose'] === 'finalizacao' ? 'Captação finalizada' : 'Mensagem no grupo');
-        echo '<tr><td data-l="Tarefa"><strong>' . h($kind) . '</strong><div class="xSmall">' . h((string)$t['task_id']) . '</div></td>'
+        echo '<tr><td data-l="Tarefa" style="min-width:110px"><strong>' . h($kind) . '</strong><div class="xSmall">' . h((string)$t['task_id']) . '</div></td>'
             . '<td data-l="Card"><a href="/demands_view.php?id=' . (int)$t['card_id'] . '" target="_blank">#' . (int)$t['card_id'] . '</a> ' . h(mb_strimwidth((string)($t['card_title'] ?? ''), 0, 60, '…')) . '</td>'
             . '<td data-l="Grupo">' . h((string)($t['group_name'] ?? '—')) . ((string)($t['evolution_group_jid'] ?? '') !== '' ? '<div class="xSmall">' . h((string)$t['evolution_group_jid']) . '</div>' : '<div class="xSmall">ainda sem ID do WhatsApp</div>') . '</td>'
             . '<td class="xNo" data-l="Número">' . h((string)($t['claimed_by_phone'] ?: ($t['sender_phone'] ?: 'qualquer'))) . '</td>'
             . '<td data-l="Situação"><span class="xTag ' . $stCls . '">' . h($stTxt) . '</span>'
             . ((string)($t['phase'] ?? '') !== '' ? '<div class="xSmall">fase: ' . h((string)$t['phase']) . '</div>' : '')
             . ((int)$t['attempts'] > 1 ? '<div class="xSmall">' . (int)$t['attempts'] . ' entregas</div>' : '')
-            . ($t['adds_count'] !== null ? '<div class="xSmall">' . (int)$t['adds_count'] . ' pessoa(s) nesta entrega' . ($t['lookups'] !== null ? ' · ' . (int)$t['lookups'] . ' consulta(s) ao WhatsApp' : '') . '</div>' : '')
-            . ((string)($t['wa_error_code'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">aviso de limite: ' . h((string)$t['wa_error_code']) . ' (na fila até liberar o número)</div>' : '')
-            . ((string)($t['error'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">' . h(mb_strimwidth((string)($t['error_code'] ? $t['error_code'] . ': ' : '') . (string)$t['error'], 0, 200, '…')) . '</div>' : '') . '</td>'
-            . '<td data-l="Criada">' . h((string)$t['created_at']) . '</td>'
+            . ($t['adds_count'] !== null && (string)$t['type'] === 'captacao' ? '<div class="xSmall">' . (int)$t['adds_count'] . ((string)$t['status'] === 'concluida' ? ' pessoa(s) adicionada(s) ao grupo' : ' pessoa(s) nesta entrega')
+                . ($t['lookups'] !== null ? ' · ' . (int)$t['lookups'] . ' consulta(s) ao WhatsApp' : '') . '</div>' : '')
+            . ($postponed ? '<div class="xSmall" style="color:#854d0e">' . h((string)$t['postponed_reason']) . ((int)($t['postponed_count'] ?? 0) > 1 ? ' (' . (int)$t['postponed_count'] . 'º adiamento)' : '') . '</div>' : '')
+            . ((string)($t['wa_error_code'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">código do WhatsApp: ' . h((string)$t['wa_error_code']) . ((string)$t['status'] === 'pendente' ? '' : ' (numa tentativa anterior)') . '</div>' : '')
+            . (($t['result_attempt'] ?? null) !== null && (int)$t['result_attempt'] > 1 ? '<div class="xSmall">tentativa ' . (int)$t['result_attempt'] . ' da extensão</div>' : '')
+            . ((string)($t['error'] ?? '') !== '' && !$postponed ? '<div class="xSmall" style="color:#b91c1c">' . h(mb_strimwidth((string)($t['error_code'] ? $t['error_code'] . ': ' : '') . (string)$t['error'], 0, 200, '…')) . '</div>' : '') . '</td>'
+            . '<td class="xNo" data-l="Criada">' . h((string)$t['created_at']) . '</td>'
             . '<td class="xNo" data-l="Teste"><a class="btn" style="font-size:12px;padding:4px 10px" href="/admin_wa_extensao.php?sim=' . h(rawurlencode((string)$t['task_id'])) . '#sim">Testar</a></td></tr>';
     }
     echo '</tbody></table></div>';
@@ -248,8 +288,8 @@ if (!$events) {
 } else {
     echo '<div style="overflow-x:auto"><table class="xTable"><thead><tr><th>Quando</th><th>Tipo</th><th>Número</th><th>Tarefa</th><th>Processado</th></tr></thead><tbody>';
     foreach ($events as $e) {
-        echo '<tr><td data-l="Quando">' . h((string)$e['received_at']) . '</td><td data-l="Tipo">' . h((string)$e['type']) . '</td>'
-            . '<td data-l="Número">' . h((string)($e['phone'] ?? '')) . '</td><td data-l="Tarefa">' . h((string)($e['task_id'] ?? '')) . '</td>'
+        echo '<tr><td class="xNo" data-l="Quando">' . h((string)$e['received_at']) . '</td><td class="xNo" data-l="Tipo">' . h((string)$e['type']) . '</td>'
+            . '<td class="xNo" data-l="Número">' . h((string)($e['phone'] ?? '')) . '</td><td class="xNo" data-l="Tarefa">' . h((string)($e['task_id'] ?? '')) . '</td>'
             . '<td data-l="Processado">' . ($e['processed_at'] !== null ? '<span class="xTag xOk">Sim</span>' : '<span class="xTag xBad">Não</span>')
             . ((string)($e['error'] ?? '') !== '' ? '<div class="xSmall" style="color:#b91c1c">' . h(mb_strimwidth((string)$e['error'], 0, 200, '…')) . '</div>' : '') . '</td></tr>';
     }

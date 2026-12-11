@@ -533,6 +533,11 @@ foreach ($dispatchLogs as $l) {
     echo '<td>' . h((string)$l['dispatch_status']) . '</td>';
     echo '<td>' . h((string)($l['error_message'] ?? '')) . '</td>';
     echo '</tr>';
+    // Captação pela extensão do WhatsApp: quem entrou, quem recebeu convite e quem não (e o motivo).
+    $extMembers = function_exists('wa_ext_log_members_html') ? wa_ext_log_members_html((int)$l['id']) : '';
+    if ($extMembers !== '') {
+        echo '<tr><td colspan="5" style="padding-top:0">' . $extMembers . '</td></tr>';
+    }
 }
 
 echo '</tbody></table>';

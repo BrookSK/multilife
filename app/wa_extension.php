@@ -642,33 +642,52 @@ function wa_ext_task_create(array $t): array
  */
 function wa_ext_claim(string $phone): array
 {
-    $none = static fn(string $reason, int $wait = 0) => ['task' => null, 'reason' => $reason, 'retry_after' => $wait > 0 ? gmdate('Y-m-d\TH:i:s\Z', time() + $wait) : null];
-    $gate = wa_ext_gate($phone, 'mensagem_grupo');
-    if (!$gate['ok']) {
-        return $none($gate['reason'], $gate['wait']);
+    $lock = 'wa_ext_claim_' . $phone;
+    $locked = false;
+    try {
+        // Um claim por vez por número (a extensão chama a cada ~5 s; evita duas entregas juntas).
+        $locked = (int)db()->query('SELECT GET_LOCK(' . db()->quote($lock) . ', 3)')->fetchColumn() === 1;
+    } catch (Throwable $e) {}
+    try {
+        return wa_ext_claim_locked($phone);
+    } finally {
+        if ($locked) {
+            try { db()->query('SELECT RELEASE_LOCK(' . db()->quote($lock) . ')'); } catch (Throwable $e) {}
+        }
     }
-    $capGate = wa_ext_gate($phone, 'captacao');
-    $pick = db()->prepare("SELECT id, type FROM wa_extension_tasks
-        WHERE status = 'pendente' AND (sender_phone = :p OR sender_phone IS NULL OR sender_phone = '')
-          AND (not_before IS NULL OR not_before <= NOW())
-          " . ($capGate['ok'] ? '' : "AND type <> 'captacao'") . "
-        ORDER BY (type = 'mensagem_grupo') DESC, (sender_phone = :p2) DESC, id ASC LIMIT 1");
+}
+
+function wa_ext_claim_locked(string $phone): array
+{
+    $none = static fn(string $reason, int $wait = 0) => ['task' => null, 'reason' => $reason, 'retry_after' => $wait > 0 ? gmdate('Y-m-d\TH:i:s\Z', time() + $wait) : null];
+    // Suspensão, horário e uma tarefa por vez valem para tudo; a pausa entre tarefas e o
+    // intervalo de grupo novo são conferidos por tipo de tarefa (abaixo).
+    $base = wa_ext_gate($phone, 'base');
+    if (!$base['ok']) {
+        return $none($base['reason'], $base['wait']);
+    }
+    $pick = db()->prepare("SELECT t.id, t.type, wg.evolution_group_jid AS gid FROM wa_extension_tasks t
+        LEFT JOIN whatsapp_groups wg ON wg.id = t.group_id
+        WHERE t.status = 'pendente' AND (t.sender_phone = :p OR t.sender_phone IS NULL OR t.sender_phone = '')
+          AND (t.not_before IS NULL OR t.not_before <= NOW())
+        ORDER BY (t.type = 'mensagem_grupo') DESC, (t.sender_phone = :p2) DESC, t.id ASC LIMIT 30");
+    $pick->execute(['p' => $phone, 'p2' => $phone]);
     $take = db()->prepare("UPDATE wa_extension_tasks
         SET status = 'entregue', claimed_by_phone = :p, claimed_at = NOW(), attempts = attempts + 1, payload = :pl, new_group = :ng, adds_count = :ad
         WHERE id = :id AND status = 'pendente'");
-    for ($i = 0; $i < 5; $i++) {
-        $pick->execute(['p' => $phone, 'p2' => $phone]);
-        $cand = $pick->fetch(PDO::FETCH_ASSOC);
-        if (!$cand) {
-            if (!$capGate['ok']) {
-                $waiting = db()->prepare("SELECT 1 FROM wa_extension_tasks WHERE status = 'pendente' AND type = 'captacao'
-                    AND (sender_phone = ? OR sender_phone IS NULL OR sender_phone = '') LIMIT 1");
-                $waiting->execute([$phone]);
-                if ($waiting->fetchColumn()) {
-                    return $none($capGate['reason'], $capGate['wait']);
-                }
+    $gates = [];
+    $blocked = null;
+    foreach ($pick->fetchAll(PDO::FETCH_ASSOC) as $cand) {
+        // Grupo novo (sem gid) espera o intervalo entre criações; grupo existente e
+        // finalização não, mas respeitam os demais limites.
+        $kind = (string)$cand['type'] !== 'captacao' ? 'message' : ((string)($cand['gid'] ?? '') !== '' ? 'reuse' : 'create');
+        $gates[$kind] = $gates[$kind] ?? wa_ext_gate($phone, $kind);
+        if (!$gates[$kind]['ok']) {
+            // retry_after = a hora mais cedo em que alguma tarefa da fila pode sair.
+            if ($blocked === null || $gates[$kind]['wait'] < $blocked['wait']) {
+                $blocked = $gates[$kind];
             }
-            return $none('empty');
+            continue;
         }
         $id = (int)$cand['id'];
         $st = db()->prepare('SELECT * FROM wa_extension_tasks WHERE id = ?');
@@ -680,17 +699,28 @@ function wa_ext_claim(string $phone): array
         }
         $payload = wa_ext_payload_for_claim($row, $phone);
         $isCap = (string)$row['type'] === 'captacao';
+        $creates = $isCap && empty($payload['group']['gid']);
+        if ($creates && $kind !== 'create') {
+            // O gid sumiu entre a consulta e a montagem: confere de novo como grupo novo.
+            $gates['create'] = $gates['create'] ?? wa_ext_gate($phone, 'create');
+            if (!$gates['create']['ok']) {
+                if ($blocked === null || $gates['create']['wait'] < $blocked['wait']) {
+                    $blocked = $gates['create'];
+                }
+                continue;
+            }
+        }
         $take->execute([
             'p' => $phone, 'id' => $id,
             'pl' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-            'ng' => $isCap ? (empty($payload['group']['gid']) ? 1 : 0) : null,
+            'ng' => $isCap ? ($creates ? 1 : 0) : null,
             'ad' => $isCap ? count((array)($payload['professionals'] ?? [])) : null,
         ]);
         if ($take->rowCount() !== 1) {
             continue;
         }
-        if ($isCap) {
-            // Próxima captação deste número só depois do intervalo sorteado (do início desta).
+        if ($creates) {
+            // Próximo grupo NOVO deste número só depois do intervalo sorteado (do início deste).
             $gap = random_int(wa_ext_limit('gap_min_sec'), max(wa_ext_limit('gap_min_sec'), wa_ext_limit('gap_max_sec')));
             db()->prepare('UPDATE wa_extension_devices SET next_task_at = DATE_ADD(NOW(), INTERVAL ? SECOND), warmup_started_at = COALESCE(warmup_started_at, NOW()) WHERE phone = ?')
                 ->execute([$gap, $phone]);
@@ -700,7 +730,63 @@ function wa_ext_claim(string $phone): array
         }
         return ['task' => $payload, 'reason' => '', 'retry_after' => null];
     }
-    return $none('empty');
+    if ($blocked) {
+        return $none($blocked['reason'], $blocked['wait']);
+    }
+    // Só há tarefas adiadas (retry_after no futuro): avisa quando a primeira volta.
+    $w = db()->prepare("SELECT MIN(TIMESTAMPDIFF(SECOND, NOW(), not_before)) FROM wa_extension_tasks
+        WHERE status = 'pendente' AND (sender_phone = ? OR sender_phone IS NULL OR sender_phone = '') AND not_before > NOW()");
+    $w->execute([$phone]);
+    $wait = (int)($w->fetchColumn() ?: 0);
+    return $wait > 0 ? $none('cooldown', $wait) : $none('empty');
+}
+
+/**
+ * Claim vindo da rota: registra o contato e o que a extensão informa (paused, counters,
+ * reason, until, next_create_at, next_task_at). heartbeat_only = só "estou online": nunca
+ * entrega tarefa.
+ * @return array{task:?array, reason:string, retry_after:?string}
+ */
+function wa_ext_claim_request(string $phone, array $body, string $version): array
+{
+    $waReady = array_key_exists('wa_ready', $body) ? (bool)$body['wa_ready'] : true;
+    wa_ext_device_touch($phone, $waReady, $version, true);
+    $hb = !empty($body['heartbeat_only']);
+    $iso = static fn($v) => is_string($v) && trim($v) !== '' ? mb_substr(trim($v), 0, 40) : null;
+    // Horários da extensão (ISO) viram segundos a partir de agora: relógio do PHP e do banco não se misturam.
+    $secsUntil = static function ($v) use ($iso): int {
+        $s = $iso($v);
+        return $s !== null && ($t = strtotime($s)) !== false ? (int)min(172800, $t - time()) : 0;
+    };
+    $nextSecs = $secsUntil($body['next_create_at'] ?? null);
+    $nextTaskSecs = $secsUntil($body['next_task_at'] ?? null); // 0.7.1: pausa dela entre tarefas
+    try {
+        db()->prepare('UPDATE wa_extension_devices SET ext_paused = ?, ext_paused_until = ?, ext_counters = ?, ext_reason = ?, ext_until = ?,
+                       ext_next_create_at = ' . ($nextSecs > 0 ? 'DATE_ADD(NOW(), INTERVAL ' . $nextSecs . ' SECOND)' : 'NULL') . ',
+                       ext_next_task_at = ' . ($nextTaskSecs > 0 ? 'DATE_ADD(NOW(), INTERVAL ' . $nextTaskSecs . ' SECOND)' : 'NULL') . ',
+                       ext_heartbeat_at = ' . ($hb ? 'NOW()' : 'ext_heartbeat_at') . ' WHERE phone = ?')
+            ->execute([
+                !empty($body['paused']) ? 1 : 0,
+                $iso($body['paused_until'] ?? null),
+                is_array($body['counters'] ?? null) ? mb_substr((string)json_encode($body['counters']), 0, 500) : null,
+                $hb || ($body['reason'] ?? '') !== '' ? mb_substr((string)($body['reason'] ?? ''), 0, 30) : null,
+                $iso($body['until'] ?? null),
+                $phone,
+            ]);
+    } catch (Throwable $e) {
+        error_log('[WA_EXT] claim estado: ' . $e->getMessage());
+    }
+    if ($hb) {
+        $map = ['paused' => 'number_suspended', 'cap_reached' => 'cap_reached', 'cooldown' => 'cooldown', 'task_gap' => 'cooldown', 'outside_hours' => 'off_hours'];
+        $until = $iso($body['until'] ?? null);
+        $secs = $until !== null && ($t = strtotime($until)) !== false ? $t - time() : 0;
+        return ['task' => null, 'reason' => $map[(string)($body['reason'] ?? '')] ?? 'empty', 'retry_after' => $secs > 0 ? gmdate('Y-m-d\TH:i:s\Z', time() + $secs) : null];
+    }
+    if (!$waReady) {
+        // WhatsApp Web ainda carregando: não entrega nada (a tarefa espera).
+        return ['task' => null, 'reason' => 'empty', 'retry_after' => null];
+    }
+    return wa_ext_claim($phone);
 }
 
 function wa_ext_run_phase_for(string $extPhase): string
@@ -1000,11 +1086,15 @@ function wa_ext_handle_event(array $env): void
         case 'group_ready':
             if ($task) {
                 wa_ext_apply_group($task, $data, $phone);
+                if (!empty($data['created'])) {
+                    // Conta o grupo criado já aqui (chega antes do resultado).
+                    wa_ext_mark_group_created($task, $phone);
+                }
             }
             return;
         case 'task_result':
             if ($task) {
-                wa_ext_handle_result($task, $data, $phone);
+                wa_ext_handle_result($task, $data, $phone, (string)($env['event_id'] ?? ''));
             }
             return;
         case 'message_ack':
@@ -1045,42 +1135,110 @@ function wa_ext_error_text(string $code, string $error, string $phone, string $g
         'invalid_task' => 'A extensão recusou a tarefa (dados incompletos).',
         'resume_limit' => 'A extensão desistiu depois de várias tentativas.',
         'exception' => 'Erro inesperado na extensão.',
+        'wa_limit' => 'O WhatsApp recusou por limite no número ' . ($phone !== '' ? $phone : 'da extensão') . '.',
+        'cap_reached' => 'A extensão chegou no teto dela (grupos, pessoas ou convites do dia).',
+        'wa_paused' => 'A extensão está pausada depois de uma restrição do WhatsApp.',
+        'chats_not_loaded' => 'A lista de conversas do WhatsApp Web não carregou; a extensão não criou o grupo para não duplicar.',
+        'extension_unavailable' => 'A extensão não podia executar a tarefa naquele momento.',
+        'create_uncertain' => 'A página do WhatsApp Web recarregou enquanto o grupo "' . $groupName . '" era criado e o grupo não apareceu. A extensão NÃO criou outro e o sistema não reenvia sozinho: '
+            . 'confira no WhatsApp de ' . ($phone !== '' ? $phone : 'quem executou') . ' se o grupo existe e depois clique em "Realizar Captação" de novo (a extensão acha o grupo pelo nome).',
     ];
     $txt = $map[$code] ?? 'A extensão não concluiu a captação.';
     return $txt . ($error !== '' ? ' Detalhe: ' . mb_strimwidth($error, 0, 200, '…') : '');
 }
 
-function wa_ext_handle_result(array $task, array $data, string $envPhone): void
+/** Número da tentativa do resultado: data.attempt, senão o fim do event_id "result|{task_id}|{attempt}". */
+function wa_ext_result_attempt(array $data, string $eventId, array $task): int
+{
+    if (isset($data['attempt']) && is_numeric($data['attempt'])) {
+        return max(1, (int)$data['attempt']);
+    }
+    $parts = explode('|', $eventId);
+    if (count($parts) >= 3 && $parts[0] === 'result' && ctype_digit((string)end($parts))) {
+        return max(1, (int)end($parts));
+    }
+    return max(1, (int)($task['attempts'] ?? 1));
+}
+
+/**
+ * Tarefa ADIADA (não falhou): volta para a fila com o mesmo task_id, só depois do
+ * retry_after (nunca em loop curto). Restrição do WhatsApp também para o número.
+ * O card continua aguardando e o acompanhamento mostra "Adiada".
+ */
+function wa_ext_task_postpone(array $task, array $data, string $sender, string $limitCode): void
+{
+    $retry = ($data['retry_after'] ?? '') !== '' ? strtotime((string)$data['retry_after']) : false;
+    $secs = $retry ? $retry - time() : 0;
+    $secs = $limitCode !== '' ? max(0, $secs) : ($retry ? max(60, $secs) : WA_EXT_POSTPONE_DEFAULT_SECONDS);
+    $secs = min($secs, 7 * 86400);
+    $code = (string)($data['error_code'] ?? '');
+    $why = wa_ext_postpone_text($data, $sender, $secs, $limitCode);
+    db()->prepare("UPDATE wa_extension_tasks SET status = 'pendente', phase = NULL, wa_error_code = ?, error_code = ?, error = ?,
+                   not_before = " . ($secs > 0 ? 'DATE_ADD(NOW(), INTERVAL ' . (int)$secs . ' SECOND)' : 'NULL') . ", result = ?,
+                   postponed_reason = ?, postponed_count = postponed_count + 1, attempts = IF(attempts > 0, attempts - 1, 0)
+                   WHERE id = ?")
+        ->execute([
+            ($limitCode !== '' ? mb_substr($limitCode, 0, 60) : (((string)($data['wa_error_code'] ?? '') !== '') ? mb_substr((string)$data['wa_error_code'], 0, 60) : null)),
+            mb_substr($code !== '' ? $code : ($limitCode !== '' ? 'wa_limit' : 'retry_later'), 0, 40),
+            mb_substr((string)($data['error'] ?? ''), 0, 500),
+            json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            mb_strimwidth(ucfirst($why), 0, 255, '…'),
+            (int)$task['id'],
+        ]);
+    if ($limitCode !== '') {
+        wa_ext_device_suspend($sender, $limitCode, (string)($data['retry_after'] ?? ''), (string)$task['task_id']);
+    } elseif ($code === 'cap_reached' && $secs > 0 && $sender !== '') {
+        // Teto local da extensão: o número espera até o retry_after.
+        db()->prepare('UPDATE wa_extension_devices SET limit_until = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE phone = ?')->execute([$secs, $sender]);
+    }
+    if ((string)$task['type'] === 'captacao' && (int)($task['run_id'] ?? 0) > 0) {
+        demand_dispatch_run_set_phase((int)$task['run_id'], 'starting', mb_strimwidth('Captação adiada (não é falha): ' . $why, 0, 250, '…'));
+    }
+    wa_event_log($limitCode !== '' ? 'error' : 'warn', 'captacao', 'extensao_tarefa_adiada', [
+        'status' => (string)$task['cap_code'],
+        'summary' => 'Tarefa ' . $task['task_id'] . ' (card #' . (int)$task['card_id'] . ') adiada: ' . $why,
+        'details' => ['codigo' => $code, 'wa_error_code' => $data['wa_error_code'] ?? null, 'retry_after' => $data['retry_after'] ?? null],
+    ]);
+}
+
+function wa_ext_handle_result(array $task, array $data, string $envPhone, string $eventId = ''): void
 {
     $ok = !empty($data['ok']);
     $sender = wa_ext_phone((string)($data['sender_phone'] ?? '')) ?: $envPhone;
     $code = (string)($data['error_code'] ?? '');
     $err = (string)($data['error'] ?? '');
+    $attempt = wa_ext_result_attempt($data, $eventId, $task);
+    // Vale a tentativa de maior attempt: resultado de uma tentativa antiga chegando atrasado
+    // fica só registrado (evento), e uma tarefa concluída não é reaberta por erro/adiamento.
+    if (($task['result_attempt'] ?? null) !== null && $attempt < (int)$task['result_attempt']) {
+        return;
+    }
+    if ((string)$task['status'] === 'concluida' && !$ok) {
+        return;
+    }
+    db()->prepare('UPDATE wa_extension_tasks SET result_attempt = ? WHERE id = ?')->execute([$attempt, (int)$task['id']]);
+    // Próxima tarefa deste número só depois de uma pausa sorteada (nunca fixa, mínimo 30 s).
+    wa_ext_draw_task_gap($sender !== '' ? $sender : (string)($task['claimed_by_phone'] ?? ''));
     // Membros, convites, ids que funcionaram, consultas feitas (lookups) e se criou grupo.
     try {
         wa_ext_record_result($task, $data, $sender);
     } catch (Throwable $e) {
         error_log('[WA_EXT] registro do resultado: ' . $e->getMessage());
     }
-    // FREIO: o WhatsApp avisou limite/restrição. O número para (liberação manual) e a tarefa
-    // volta para a fila; não conta como falha do card.
-    $limitCode = !$ok ? wa_ext_limit_code($data) : '';
-    if ($limitCode !== '') {
-        $retry = ($data['retry_after'] ?? '') !== '' ? strtotime((string)$data['retry_after']) : false;
-        db()->prepare("UPDATE wa_extension_tasks SET status = 'pendente', phase = NULL, wa_error_code = ?, error_code = ?, error = ?,
-                       not_before = " . ($retry ? 'DATE_ADD(NOW(), INTERVAL ? SECOND)' : 'NULL') . ", result = ? WHERE id = ?")
-            ->execute(array_merge(
-                [mb_substr($limitCode, 0, 60), mb_substr($code !== '' ? $code : 'limite', 0, 40), mb_substr($err, 0, 500)],
-                $retry ? [max(60, $retry - time())] : [],
-                [json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), (int)$task['id']]
-            ));
-        wa_ext_device_suspend($sender, $limitCode, (string)($data['retry_after'] ?? ''), (string)$task['task_id']);
-        if ((string)$task['type'] === 'captacao') {
-            demand_dispatch_run_finish((int)($task['run_id'] ?? 0), 'failed',
-                'Captação ainda NÃO enviada: o WhatsApp avisou limite no número ' . $sender . ' (' . $limitCode . '). O número foi parado por segurança e a captação '
-                . 'continua na fila: ela sai sozinha depois que alguém liberar o número em Configurações → Extensão do WhatsApp.', 0, 1);
-        }
+    $kind = wa_ext_result_kind($data);
+    if ($kind === 'restricted' || $kind === 'postponed') {
+        wa_ext_task_postpone($task, $data, $sender, $kind === 'restricted' ? wa_ext_limit_code($data) : '');
         return;
+    }
+    if ($kind === 'uncertain') {
+        // Não reenvia: a extensão não sabe se o grupo foi criado. A equipe confere no WhatsApp.
+        $gq = db()->prepare('SELECT name FROM whatsapp_groups WHERE id = ?');
+        $gq->execute([(int)($task['group_id'] ?? 0)]);
+        wa_event_log('error', 'captacao', 'extensao_criacao_incerta', [
+            'status' => (string)$task['cap_code'],
+            'summary' => 'Card #' . (int)$task['card_id'] . ': confira no WhatsApp do número ' . $sender . ' se o grupo "' . (string)($gq->fetchColumn() ?: '') . '" foi criado. '
+                . 'A extensão não criou outro e o sistema não reenvia sozinho.',
+        ]);
     }
     db()->prepare('UPDATE wa_extension_tasks SET status = ?, result = ?, error_code = ?, error = ?, finished_at = NOW(), phase = NULL WHERE id = ?')
         ->execute([
@@ -1118,6 +1276,13 @@ function wa_ext_handle_result(array $task, array $data, string $envPhone): void
         'without_whatsapp' => array_values((array)($members['without_whatsapp'] ?? [])),
         'invites_sent' => count(array_filter($invites, static fn($i) => is_array($i) && !empty($i['sent']))),
         'group_size' => $members['group_size'] ?? null,
+        'skipped_by_cap' => array_values((array)($members['skipped_by_cap'] ?? [])),
+        // Quem recebeu convite e quem não recebeu (e o motivo), para o card.
+        'invites' => array_values(array_map(static fn($i) => [
+            'phone' => (string)($i['phone'] ?? ''), 'sent' => !empty($i['sent']), 'skipped' => !empty($i['skipped']),
+            'reason' => isset($i['reason']) ? mb_substr((string)$i['reason'], 0, 60) : null, 'error' => isset($i['error']) ? mb_substr((string)$i['error'], 0, 120) : null,
+        ], array_filter($invites, 'is_array'))),
+        'lookups' => isset($data['lookups']) ? (int)$data['lookups'] : null,
     ];
     $inst = $sender !== '' ? wa_ext_instance_for_phone($sender) : '';
 
@@ -1513,10 +1678,26 @@ function wa_ext_run_overlay(int $runId): ?array
     if (!$t) {
         return null;
     }
-    $open = in_array((string)$t['status'], WA_EXT_OPEN_STATUSES, true);
-    return ['open' => $open, 'status' => (string)$t['status'], 'message' => $open && in_array((string)$t['status'], ['pendente', 'entregue'], true)
-        ? wa_ext_waiting_message((string)($t['sender_phone'] ?? ''))
-        : null];
+    $status = (string)$t['status'];
+    $open = in_array($status, WA_EXT_OPEN_STATUSES, true);
+    $msg = null;
+    if ($status === 'pendente') {
+        $phone = (string)($t['claimed_by_phone'] ?? '') ?: (string)($t['sender_phone'] ?? '');
+        $still = false;
+        if ((string)($t['postponed_reason'] ?? '') !== '') {
+            // Adiada: mostra o motivo enquanto o retry_after não passou (ou o número segue parado).
+            $nb = db()->prepare('SELECT (not_before IS NOT NULL AND not_before > NOW()) FROM wa_extension_tasks WHERE id = ?');
+            $nb->execute([(int)$t['id']]);
+            $dev = $phone !== '' ? wa_ext_device_row($phone) : null;
+            $still = (int)$nb->fetchColumn() === 1 || ($dev && $dev['suspended_at'] !== null);
+        }
+        $msg = $still
+            ? 'Captação adiada (não é falha): ' . lcfirst((string)$t['postponed_reason'])
+            : wa_ext_waiting_message($phone);
+    } elseif ($status === 'entregue') {
+        $msg = 'A extensão do WhatsApp (' . (string)($t['claimed_by_phone'] ?? '') . ') pegou a captação...';
+    }
+    return ['open' => $open, 'status' => $status, 'message' => $msg];
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,8 +1755,17 @@ function wa_ext_simulate(string $action, string $taskId, array $o = []): string
                 'number_suspended' => 'número parado depois de aviso de limite', 'off_hours' => 'fora do horário de envio'][$got['reason']] ?? $got['reason'];
             return 'Claim do número ' . $phone . ': sem tarefa (' . $why . ')' . ($got['retry_after'] ? ', volta em ' . $got['retry_after'] : '') . '.';
         case 'limit':
-            return $send('task_result', $base + ['ok' => false, 'type' => (string)$task['type'], 'error_code' => 'create_failed', 'error' => 'rate-overlimit',
-                'wa_error_code' => 'rate-overlimit', 'retry_later' => true, 'failed_phase' => 'criando_grupo', 'sender_phone' => $phone, 'lookups' => 0]);
+            return $send('task_result', $base + ['ok' => false, 'type' => (string)$task['type'], 'error_code' => 'wa_limit', 'error' => 'rate-overlimit',
+                'wa_error_code' => 'rate-overlimit', 'retry_later' => true, 'retry_after' => gmdate('Y-m-d\TH:i:s.000\Z', time() + 86400),
+                'failed_phase' => 'criando_grupo', 'sender_phone' => $phone, 'lookups' => 0, 'attempt' => max(1, (int)$task['attempts'])]);
+        case 'postpone':
+            return $send('task_result', $base + ['ok' => false, 'type' => (string)$task['type'], 'error_code' => 'extension_unavailable', 'error' => 'simulação: intervalo entre criações',
+                'retry_later' => true, 'retry_after' => gmdate('Y-m-d\TH:i:s.000\Z', time() + 300), 'sender_phone' => $phone, 'lookups' => 0,
+                'attempt' => max(1, (int)$task['attempts'])]);
+        case 'uncertain':
+            return $send('task_result', $base + ['ok' => false, 'type' => (string)$task['type'], 'error_code' => 'create_uncertain',
+                'error' => 'simulação: a página recarregou durante a criação', 'failed_phase' => 'criando_grupo', 'sender_phone' => $phone, 'lookups' => 0,
+                'attempt' => max(1, (int)$task['attempts'])]);
         case 'received':
             return $send('task_received', $base + ['type' => (string)$task['type'], 'group_name' => (string)($payload['group']['name'] ?? ''), 'professionals' => count((array)($payload['professionals'] ?? []))]);
         case 'progress':
