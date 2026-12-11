@@ -40,7 +40,7 @@ try {
         $who = (string)(auth_user()['name'] ?? ('usuário #' . (int)auth_user_id()));
         wa_ext_device_release($ph, $who);
         audit_log('update', 'wa_extension_devices', $ph, ['suspenso' => true], ['suspenso' => false]);
-        $back('success', 'Número ' . $ph . ' liberado. Ele volta com aquecimento e com o intervalo mínimo antes da próxima captação.');
+        $back('success', 'Número ' . $ph . ' liberado. Ele volta ' . (wa_ext_warmup_on() ? 'com aquecimento e ' : '') . 'com o intervalo mínimo antes da próxima captação.');
     }
     if ($action === 'token') {
         wa_ext_token_regenerate();

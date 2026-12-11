@@ -13,7 +13,7 @@ declare(strict_types=1);
  * Aqui a PLATAFORMA passa a controlar o ritmo; a extensão é a segunda trava:
  *  - /claim só entrega captação quando o intervalo sorteado (2 a 10 min, do início de um
  *    grupo ao início do seguinte) já passou para aquele número;
- *  - tetos por número: grupos por hora e por dia (com aquecimento), pessoas adicionadas
+ *  - tetos por número: grupos por hora e por dia (aquecimento opcional, desligado por padrão), pessoas adicionadas
  *    por dia e convites privados por dia; horário de funcionamento (8h às 20h);
  *  - freio: rate-overlimit / account_reachout_restricted / account_restricted suspendem o
  *    número até alguém liberar na tela (Configurações → Extensão do WhatsApp); a tarefa
@@ -42,7 +42,9 @@ const WA_EXT_LIMIT_DEFAULTS = [
     'action_max_ms' => 12000,
     'hour_start' => 8,         // horário de funcionamento (Brasília)
     'hour_end' => 20,
-    'warmup' => 1,             // aquecimento: dias 1-2 = 5 grupos, 3-5 = 10, depois o teto do dia
+    // 1 = SEM o aquecimento (padrão). 0 = aquecimento ligado: número novo ou liberado depois de
+    // restrição cria no máximo 5 grupos/dia nos dias 1-2 e 10 nos dias 3-5, depois o teto do dia.
+    'warmup_skip' => 1,
     'suspend_hours' => 24,     // suspensão depois de restrição (liberação manual)
 ];
 
@@ -85,11 +87,12 @@ function wa_ext_limits_save(array $in): void
         'gap_min_sec' => [60, 3600], 'gap_max_sec' => [60, 7200], 'task_gap_min_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'task_gap_max_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'groups_hour' => [1, 30], 'groups_day' => [1, 60],
         'adds_day' => [1, 600], 'people_per_task' => [1, 10], 'invites_day' => [0, 100], 'invite_person_days' => [1, 60],
         'action_min_ms' => [1000, 60000], 'action_max_ms' => [1000, 120000], 'hour_start' => [0, 23], 'hour_end' => [1, 24],
-        'warmup' => [0, 1], 'suspend_hours' => [1, 168],
+        'warmup_skip' => [0, 1], 'suspend_hours' => [1, 168],
     ];
     $vals = [];
     foreach ($ranges as $k => [$lo, $hi]) {
-        $v = array_key_exists($k, $in) ? (int)$in[$k] : ($k === 'warmup' ? 0 : wa_ext_limit($k));
+        // Caixa de marcar: desmarcada não vem no formulário (= 0).
+        $v = array_key_exists($k, $in) ? (int)$in[$k] : ($k === 'warmup_skip' ? 0 : wa_ext_limit($k));
         $vals[$k] = max($lo, min($hi, $v));
     }
     if ($vals['gap_max_sec'] < $vals['gap_min_sec']) {
@@ -300,11 +303,17 @@ function wa_ext_counters(string $phone): array
     return $c + ['groups_hour' => 0, 'groups_day' => 0, 'adds_day' => 0, 'invites_day' => 0];
 }
 
-/** Teto de grupos do dia, com o aquecimento do número. */
+/** Aquecimento ligado? (Padrão: desligado, sem o limite de 5/10 grupos por dia no começo.) */
+function wa_ext_warmup_on(): bool
+{
+    return wa_ext_limit('warmup_skip') !== 1;
+}
+
+/** Teto de grupos do dia, com o aquecimento do número (se ligado). */
 function wa_ext_groups_day_cap(?array $dev): int
 {
     $cap = wa_ext_limit('groups_day');
-    if (wa_ext_limit('warmup') === 1 && $dev && $dev['warmup_started_at'] !== null) {
+    if (wa_ext_warmup_on() && $dev && $dev['warmup_started_at'] !== null) {
         $days = intdiv((int)$dev['warmup_h'], 24);
         $cap = min($cap, $days < 2 ? 5 : ($days < 5 ? 10 : $cap));
     }
@@ -488,14 +497,14 @@ function wa_ext_device_suspend(string $phone, string $code, ?string $untilIso = 
     ]);
 }
 
-/** Libera o número suspenso. Ele volta com aquecimento e com a pausa mínima antes da próxima. */
+/** Libera o número suspenso. Ele volta com a pausa mínima antes da próxima (e com aquecimento, se ligado). */
 function wa_ext_device_release(string $phone, string $by): void
 {
     db()->prepare('UPDATE wa_extension_devices SET suspended_at = NULL, suspended_until = NULL, suspended_reason = NULL, limit_until = NULL,
                    ext_paused = 0, warmup_started_at = NOW(), next_task_at = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE phone = ?')
         ->execute([wa_ext_limit('gap_min_sec'), $phone]);
     db()->prepare("UPDATE wa_extension_tasks SET not_before = NULL WHERE status = 'pendente' AND (sender_phone = ? OR claimed_by_phone = ?)")->execute([$phone, $phone]);
-    wa_event_log('info', 'captacao', 'extensao_numero_liberado', ['summary' => 'Número ' . $phone . ' liberado por ' . $by . ' (volta com aquecimento)']);
+    wa_event_log('info', 'captacao', 'extensao_numero_liberado', ['summary' => 'Número ' . $phone . ' liberado por ' . $by . (wa_ext_warmup_on() ? ' (volta com aquecimento)' : '')]);
 }
 
 /**

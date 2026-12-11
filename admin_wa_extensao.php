@@ -92,7 +92,7 @@ foreach ($devices as $d) {
         . '<div class="xMuted" style="margin-top:6px;color:#7f1d1d">Motivo: <strong>' . h((string)($dv['suspended_reason'] ?? '')) . '</strong> · desde ' . h((string)$dv['suspended_at'])
         . ' · sugerido liberar a partir de ' . h((string)($dv['suspended_until'] ?? '')) . '. ' . (int)$nPend->fetchColumn() . ' tarefa(s) deste número esperando na fila (adiadas, não contam como falha).</div>'
         . '<div class="xMuted" style="margin-top:6px;color:#7f1d1d">Libere no painel da extensão (⚙ → liberar), de preferência depois de ' . wa_ext_limit('suspend_hours') . ' h: o sistema libera junto. '
-        . 'Se a extensão já foi liberada e o número continua aqui, use "Liberar o número" na lista de extensões abaixo. Ele volta com aquecimento (poucos grupos por dia).</div></section>';
+        . 'Se a extensão já foi liberada e o número continua aqui, use "Liberar o número" na lista de extensões abaixo.' . (wa_ext_warmup_on() ? ' Ele volta com aquecimento (poucos grupos por dia).' : '') . '</div></section>';
 }
 
 // ---------- Configuração ----------
@@ -147,8 +147,9 @@ foreach ($fields as [$k, $label, $help]) {
         . ($help !== '' ? '<span class="helpText" style="margin-top:0">' . h($help) . '</span>' : '') . '</label>';
 }
 echo '</div>';
-echo '<label class="xMode"><input type="checkbox" name="lim[warmup]" value="1"' . ($lim['warmup'] ? ' checked' : '') . '><span>Aquecimento do número'
-    . '<span class="xSmall" style="display:block;font-weight:400">Número novo ou liberado depois de restrição: dias 1 e 2 até 5 grupos, dias 3 a 5 até 10, depois o teto do dia.</span></span></label>';
+echo '<label class="xMode"><input type="checkbox" name="lim[warmup_skip]" value="1"' . ($lim['warmup_skip'] ? ' checked' : '') . '><span>Sem o limite de aquecimento (5 grupos por dia no começo)'
+    . '<span class="xSmall" style="display:block;font-weight:400">Marcado: o número cria grupos até o teto do dia desde o primeiro dia. '
+    . 'Desmarcado: número novo ou liberado depois de restrição cria no máximo 5 grupos por dia nos dias 1 e 2 e 10 nos dias 3 a 5, depois o teto do dia.</span></span></label>';
 echo '<div class="xRow"><button class="btn btnPrimary" type="submit" style="width:auto">Salvar limites</button></div>';
 echo '</form></section>';
 
@@ -171,7 +172,7 @@ if (!$devices) {
                 . ' · desde ' . h((string)$dev['suspended_at']) . ' · sugerido liberar a partir de ' . h((string)($dev['suspended_until'] ?? '')) . '</div>'
                 . '<form method="post" action="/admin_wa_extensao_post.php" style="margin-top:6px" onsubmit="return confirm(\'Liberar o número ' . h((string)$d['phone']) . '? '
                 . ((int)($dev['suspended_s'] ?? 0) > 0 ? 'Ainda não passaram as ' . wa_ext_limit('suspend_hours') . ' h sugeridas. ' : '')
-                . 'Ele volta com aquecimento (poucos grupos por dia) e com a pausa mínima antes da próxima captação.\')">'
+                . 'Ele volta ' . (wa_ext_warmup_on() ? 'com aquecimento (poucos grupos por dia) e ' : '') . 'com a pausa mínima antes da próxima captação.\')">'
                 . '<input type="hidden" name="action" value="release"><input type="hidden" name="phone" value="' . h((string)$d['phone']) . '">'
                 . '<button class="btn" type="submit" style="width:auto;font-size:12px;padding:4px 10px">Liberar o número</button></form>';
         } elseif (!$gate['ok']) {
