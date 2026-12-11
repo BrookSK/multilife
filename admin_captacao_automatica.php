@@ -113,7 +113,11 @@ if ($showForm) {
     echo '<label class="caCheck"><input type="checkbox" name="include_multi" value="1" checked> Incluir multidisciplinares (uma por especialidade)</label>';
     echo '<label class="caCheck"><input type="checkbox" name="shuffle" value="1"> Misturar a ordem dos cards</label>';
     echo '<label class="caCheck"><input type="checkbox" name="start" value="1" checked> Começar agora</label>';
+    echo '<label class="caCheck"><input type="checkbox" name="any_hour" value="1" checked> Pode rodar fora do horário de envio (teste)</label>';
     echo '</div>';
+    echo '<div class="caMuted">Fora do horário: as captações desta automação saem a qualquer hora, sem esperar o horário de envio (' . (function_exists('wa_ext_limit') ? wa_ext_limit('hour_start') . 'h às ' . wa_ext_limit('hour_end') . 'h' : '8h às 20h')
+        . ', Brasília). As pausas, os intervalos entre grupos, os tetos e a suspensão por restrição continuam valendo. '
+        . 'A extensão tem o horário dela: para testar à noite, ajuste também na extensão (⚙ → Limites e ritmo → Horário).</div>';
     echo '<div class="caMuted">A captação usa o WhatsApp vinculado ao seu usuário (o mesmo do clique na tela) e segue as regras normais: grupo por especialidade + cidade + zona, criado na primeira vez e reaproveitado depois.</div>';
     echo '<div class="caRow"><button class="btn btnPrimary" type="submit"' . ($preview ? '' : ' disabled') . '>Criar automação</button>';
     if ($campaigns) {
@@ -130,7 +134,8 @@ if ($camp && $report) {
     echo '<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">';
     echo '<div style="min-width:0"><div style="font-weight:800;font-size:17px">' . h((string)$camp['name']) . ' <span class="caTag ' . $csCls . '">' . h($csTxt) . '</span></div>';
     echo '<div class="caMuted">Cards com "' . h((string)$camp['title_filter']) . '" · intervalos ' . h((string)$camp['intervals']) . ' min ('
-        . ((string)$camp['interval_mode'] === 'aleatorio' ? 'sorteados' : 'na ordem') . ')';
+        . ((string)$camp['interval_mode'] === 'aleatorio' ? 'sorteados' : 'na ordem') . ')'
+        . (!empty($camp['any_hour']) ? ' · <strong>roda fora do horário de envio (teste)</strong>' : ' · só no horário de envio');
     if ((string)$camp['status'] === 'rodando') {
         $left = (int)$camp['next_run_at'] - time();
         echo ' · próxima captação ' . ($left > 0 ? 'em ' . (int)ceil($left / 60) . ' min (' . h(date('H:i', (int)$camp['next_run_at'])) . ')' : 'no próximo minuto');
@@ -154,6 +159,8 @@ if ($camp && $report) {
     }
     if (in_array((string)$camp['status'], ['rodando', 'pausada'], true)) {
         $btn('parar', '⏹ Encerrar', '', 'Encerrar esta automação? As captações já feitas continuam.');
+        $btn(!empty($camp['any_hour']) ? 'horario_comercial' : 'horario_livre',
+            !empty($camp['any_hour']) ? '🕗 Voltar ao horário de envio' : '🌙 Rodar fora do horário (teste)');
     }
     echo '<span class="caCheck" style="font-size:13px;white-space:nowrap"><input type="checkbox" id="caAuto" checked><label for="caAuto" style="display:inline;margin:0;font-size:13px;font-weight:600;cursor:pointer">Atualizar sozinho</label></span>';
     echo '</div></div>';

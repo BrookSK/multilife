@@ -64,8 +64,45 @@ function cap_auto_ensure_schema(): void
             INDEX idx_campaign (campaign_id, position),
             INDEX idx_demand (demand_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        // Teste fora do horário de envio (8h–20h): só vale para as tarefas desta automação.
+        if (!db()->query("SHOW COLUMNS FROM cap_auto_campaigns LIKE 'any_hour'")->fetch()) {
+            db()->exec('ALTER TABLE cap_auto_campaigns ADD COLUMN any_hour TINYINT(1) NOT NULL DEFAULT 0');
+        }
     } catch (Throwable $e) {
         error_log('[CAP_AUTO] tabelas: ' . $e->getMessage());
+    }
+}
+
+/** Liga/desliga "pode rodar fora do horário de envio" (teste) de uma automação. */
+function cap_auto_set_any_hour(int $id, bool $on): void
+{
+    cap_auto_ensure_schema();
+    db()->prepare('UPDATE cap_auto_campaigns SET any_hour = ? WHERE id = ?')->execute([$on ? 1 : 0, $id]);
+}
+
+/**
+ * A tarefa da extensão veio de uma automação de teste que pode rodar fora do horário
+ * de envio? Confere pela captação (run_id) ou pelo disparo (dispatch_log_id, usado pela
+ * mensagem de CAPTAÇÃO FINALIZADA desses cards).
+ */
+function cap_auto_task_any_hour(array $task): bool
+{
+    $run = (int)($task['run_id'] ?? 0);
+    $log = (int)($task['dispatch_log_id'] ?? 0);
+    if ($run <= 0 && $log <= 0) {
+        return false;
+    }
+    try {
+        cap_auto_ensure_schema();
+        // Finalização: a tarefa não tem run_id; acha a captação do mesmo disparo.
+        $st = db()->prepare("SELECT 1 FROM cap_auto_items i INNER JOIN cap_auto_campaigns c ON c.id = i.campaign_id
+            WHERE c.any_hour = 1 AND ((? > 0 AND i.run_id = ?) OR (? > 0 AND i.dispatch_log_id = ?)
+                OR (? > 0 AND i.run_id IN (SELECT t.run_id FROM wa_extension_tasks t WHERE t.dispatch_log_id = ? AND t.type = 'captacao' AND t.run_id IS NOT NULL)))
+            LIMIT 1");
+        $st->execute([$run, $run, $log, $log, $log, $log]);
+        return (bool)$st->fetchColumn();
+    } catch (Throwable $e) {
+        return false;
     }
 }
 
@@ -144,11 +181,12 @@ function cap_auto_create(array $in, int $userId): array
     $start = !empty($in['start']);
     $now = time();
     $name = trim((string)($in['name'] ?? ''));
-    db()->prepare("INSERT INTO cap_auto_campaigns (name, status, intervals, interval_mode, title_filter, include_multi, user_id, next_run_at, created_at, started_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    db()->prepare("INSERT INTO cap_auto_campaigns (name, status, intervals, interval_mode, title_filter, include_multi, user_id, next_run_at, created_at, started_at, any_hour)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         ->execute([$name !== '' ? mb_substr($name, 0, 120) : 'Captação automática ' . date('d/m H:i'), $start ? 'rodando' : 'pausada',
             implode(', ', $intervals), (string)($in['interval_mode'] ?? '') === 'aleatorio' ? 'aleatorio' : 'sequencia',
-            mb_substr($filter, 0, 120), $includeMulti ? 1 : 0, $userId > 0 ? $userId : null, $start ? $now : 0, $now, $start ? $now : 0]);
+            mb_substr($filter, 0, 120), $includeMulti ? 1 : 0, $userId > 0 ? $userId : null, $start ? $now : 0, $now, $start ? $now : 0,
+            !empty($in['any_hour']) ? 1 : 0]);
     $id = (int)db()->lastInsertId();
     $ins = db()->prepare('INSERT INTO cap_auto_items (campaign_id, position, demand_id, sub_request_id, specialty, title) VALUES (?, ?, ?, ?, ?, ?)');
     foreach ($items as $i => $it) {
@@ -281,13 +319,14 @@ function cap_auto_run_next(array $c): string
     // anterior. Senão, com a extensão fechada, as captações se acumulam e saem todas
     // juntas quando ela voltar (sem respeitar os intervalos).
     if (function_exists('wa_ext_enabled') && wa_ext_enabled() && wa_ext_tables_exist()) {
-        $wait = db()->prepare("SELECT t.task_id, t.sender_phone FROM wa_extension_tasks t
+        $wait = db()->prepare("SELECT t.task_id, t.sender_phone, t.claimed_by_phone FROM wa_extension_tasks t
             INNER JOIN cap_auto_items i ON i.run_id = t.run_id
             WHERE i.campaign_id = ? AND t.type = 'captacao' AND t.status IN ('pendente','entregue') LIMIT 1");
         $wait->execute([$id]);
         if ($w = $wait->fetch(PDO::FETCH_ASSOC)) {
+            $wPhone = (string)($w['claimed_by_phone'] ?? '') ?: (string)($w['sender_phone'] ?? '');
             db()->prepare('UPDATE cap_auto_campaigns SET next_run_at = ?, last_message = ? WHERE id = ?')
-                ->execute([time() + 60, mb_substr('Esperando a extensão do WhatsApp pegar a captação anterior. ' . wa_ext_waiting_message((string)($w['sender_phone'] ?? '')), 0, 250), $id]);
+                ->execute([time() + 60, mb_substr('Esperando a extensão do WhatsApp pegar a captação anterior. ' . wa_ext_waiting_message($wPhone, !empty($c['any_hour'])), 0, 250), $id]);
             return 'aguardando';
         }
     }

@@ -662,11 +662,12 @@ function wa_ext_claim_locked(string $phone): array
     $none = static fn(string $reason, int $wait = 0) => ['task' => null, 'reason' => $reason, 'retry_after' => $wait > 0 ? gmdate('Y-m-d\TH:i:s\Z', time() + $wait) : null];
     // Suspensão, horário e uma tarefa por vez valem para tudo; a pausa entre tarefas e o
     // intervalo de grupo novo são conferidos por tipo de tarefa (abaixo).
-    $base = wa_ext_gate($phone, 'base');
+    // (O horário de envio é conferido por tarefa: automação de teste pode rodar fora dele.)
+    $base = wa_ext_gate($phone, 'base', true);
     if (!$base['ok']) {
         return $none($base['reason'], $base['wait']);
     }
-    $pick = db()->prepare("SELECT t.id, t.type, wg.evolution_group_jid AS gid FROM wa_extension_tasks t
+    $pick = db()->prepare("SELECT t.id, t.type, t.run_id, t.dispatch_log_id, wg.evolution_group_jid AS gid FROM wa_extension_tasks t
         LEFT JOIN whatsapp_groups wg ON wg.id = t.group_id
         WHERE t.status = 'pendente' AND (t.sender_phone = :p OR t.sender_phone IS NULL OR t.sender_phone = '')
           AND (t.not_before IS NULL OR t.not_before <= NOW())
@@ -681,11 +682,13 @@ function wa_ext_claim_locked(string $phone): array
         // Grupo novo (sem gid) espera o intervalo entre criações; grupo existente e
         // finalização não, mas respeitam os demais limites.
         $kind = (string)$cand['type'] !== 'captacao' ? 'message' : ((string)($cand['gid'] ?? '') !== '' ? 'reuse' : 'create');
-        $gates[$kind] = $gates[$kind] ?? wa_ext_gate($phone, $kind);
-        if (!$gates[$kind]['ok']) {
+        $anyHour = wa_ext_task_any_hour($cand);
+        $gk = $kind . ($anyHour ? '|livre' : '');
+        $gates[$gk] = $gates[$gk] ?? wa_ext_gate($phone, $kind, $anyHour);
+        if (!$gates[$gk]['ok']) {
             // retry_after = a hora mais cedo em que alguma tarefa da fila pode sair.
-            if ($blocked === null || $gates[$kind]['wait'] < $blocked['wait']) {
-                $blocked = $gates[$kind];
+            if ($blocked === null || $gates[$gk]['wait'] < $blocked['wait']) {
+                $blocked = $gates[$gk];
             }
             continue;
         }
@@ -702,10 +705,11 @@ function wa_ext_claim_locked(string $phone): array
         $creates = $isCap && empty($payload['group']['gid']);
         if ($creates && $kind !== 'create') {
             // O gid sumiu entre a consulta e a montagem: confere de novo como grupo novo.
-            $gates['create'] = $gates['create'] ?? wa_ext_gate($phone, 'create');
-            if (!$gates['create']['ok']) {
-                if ($blocked === null || $gates['create']['wait'] < $blocked['wait']) {
-                    $blocked = $gates['create'];
+            $ck = 'create' . ($anyHour ? '|livre' : '');
+            $gates[$ck] = $gates[$ck] ?? wa_ext_gate($phone, 'create', $anyHour);
+            if (!$gates[$ck]['ok']) {
+                if ($blocked === null || $gates[$ck]['wait'] < $blocked['wait']) {
+                    $blocked = $gates[$ck];
                 }
                 continue;
             }
@@ -799,12 +803,18 @@ function wa_ext_run_phase_for(string $extPhase): string
     ][$extPhase] ?? 'starting';
 }
 
+/** Tarefa de automação de teste que pode rodar fora do horário de envio (app/captacao_auto.php)? */
+function wa_ext_task_any_hour(array $task): bool
+{
+    return function_exists('cap_auto_task_any_hour') && cap_auto_task_any_hour($task);
+}
+
 /** Texto do aviso enquanto a tarefa espera a extensão. */
-function wa_ext_waiting_message(string $senderPhone): string
+function wa_ext_waiting_message(string $senderPhone, bool $ignoreHours = false): string
 {
     $s = wa_ext_device_state($senderPhone);
     $who = $senderPhone !== '' ? ' do número ' . $senderPhone : '';
-    $gate = wa_ext_gate($s['known'] ? $s['phone'] : $senderPhone, 'captacao');
+    $gate = wa_ext_gate($s['known'] ? $s['phone'] : $senderPhone, 'captacao', $ignoreHours);
     if (!$gate['ok']) {
         return $gate['message'];
     }
@@ -840,7 +850,7 @@ function wa_ext_dispatch_from_worker(array $c): array
     $mine = wa_ext_task($taskId);
     if ($mine) {
         if (in_array((string)$mine['status'], WA_EXT_OPEN_STATUSES, true)) {
-            demand_dispatch_run_set_phase($runId, 'waiting_extension', wa_ext_waiting_message((string)($mine['sender_phone'] ?? '')));
+            demand_dispatch_run_set_phase($runId, 'waiting_extension', wa_ext_waiting_message((string)($mine['sender_phone'] ?? ''), wa_ext_task_any_hour($mine)));
         }
         return ['ok' => true, 'message' => 'Tarefa já criada.', 'task_id' => $taskId];
     }
@@ -959,7 +969,7 @@ function wa_ext_dispatch_from_worker(array $c): array
     try {
         db()->prepare('UPDATE demand_dispatch_runs SET total_targets = ? WHERE id = ?')->execute([count($pros), $runId]);
     } catch (Throwable $e) {}
-    demand_dispatch_run_set_phase($runId, 'waiting_extension', wa_ext_waiting_message($sender));
+    demand_dispatch_run_set_phase($runId, 'waiting_extension', wa_ext_waiting_message($sender, wa_ext_task_any_hour(['run_id' => $runId])));
     wa_event_log('info', 'captacao', 'extensao_tarefa_criada', [
         'status' => $cap,
         'summary' => 'Captação #' . $demandId . ' entregue à extensão do WhatsApp' . ($sender !== '' ? ' (número ' . $sender . ')' : '') . ': grupo "' . $group['name'] . '", ' . count($pros) . ' profissional(is)',
@@ -1693,7 +1703,7 @@ function wa_ext_run_overlay(int $runId): ?array
         }
         $msg = $still
             ? 'Captação adiada (não é falha): ' . lcfirst((string)$t['postponed_reason'])
-            : wa_ext_waiting_message($phone);
+            : wa_ext_waiting_message($phone, wa_ext_task_any_hour($t));
     } elseif ($status === 'entregue') {
         $msg = 'A extensão do WhatsApp (' . (string)($t['claimed_by_phone'] ?? '') . ') pegou a captação...';
     }

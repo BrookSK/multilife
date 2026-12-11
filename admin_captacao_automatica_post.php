@@ -53,6 +53,14 @@ try {
         $msg = ['pausar' => 'Automação pausada.', 'retomar' => 'Automação rodando: a próxima captação sai no próximo minuto.', 'parar' => 'Automação encerrada.'][$action];
         $back('success', $msg, '?id=' . $id);
     }
+    if ($action === 'horario_livre' || $action === 'horario_comercial') {
+        $on = $action === 'horario_livre';
+        cap_auto_set_any_hour($id, $on);
+        audit_log('update', 'cap_auto_campaigns', (string)$id, null, ['fora_do_horario' => $on]);
+        $back('success', $on
+            ? 'Pronto: as captações desta automação (inclusive as que já estão na fila) saem fora do horário de envio. Pausas, intervalos e tetos continuam valendo. Para testar à noite, ajuste também o horário na extensão (⚙ → Limites e ritmo).'
+            : 'Pronto: esta automação volta a respeitar o horário de envio.', '?id=' . $id);
+    }
     if ($action === 'agora') {
         if ((string)$c['status'] !== 'rodando') {
             $back('error', 'Comece a automação primeiro.', '?id=' . $id);

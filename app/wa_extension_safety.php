@@ -395,10 +395,12 @@ function wa_ext_suspended_text(string $phone, string $code): string
  * pausa SORTEADA (task_gap_min_sec a task_gap_max_sec, nunca abaixo de 30 s) depois do
  * último task_result do número; vale o maior entre ela e o next_task_at da extensão.
  * ('captacao' = create e 'mensagem_grupo' = message, para quem chama com o tipo da tarefa.)
+ * $ignoreHours: tarefa de automação de teste que pode rodar fora do horário de envio
+ * (o resto continua valendo: suspensão, pausas, intervalos e tetos).
  *
  * @return array{ok:bool, reason:string, wait:int, message:string}
  */
-function wa_ext_gate(string $phone, string $kind = 'create'): array
+function wa_ext_gate(string $phone, string $kind = 'create', bool $ignoreHours = false): array
 {
     $kind = ['captacao' => 'create', 'mensagem_grupo' => 'message'][$kind] ?? $kind;
     $dev = $phone !== '' ? wa_ext_device_row($phone) : null;
@@ -409,7 +411,8 @@ function wa_ext_gate(string $phone, string $kind = 'create'): array
     if ($dev && (int)$dev['ext_paused'] === 1) {
         return $no('number_suspended', 3600, 'A extensão do número ' . $phone . ' está pausada (freio dela). Libere no painel da extensão (⚙).');
     }
-    $off = wa_ext_off_hours_seconds();
+    // Horário de envio: não vale para tarefas de automação de teste marcada "fora do horário".
+    $off = $ignoreHours ? 0 : wa_ext_off_hours_seconds();
     if ($off > 0) {
         return $no('off_hours', $off, 'Fora do horário de envio (' . wa_ext_limit('hour_start') . 'h às ' . wa_ext_limit('hour_end') . 'h, Brasília). Sai a partir de ' . wa_ext_when($off) . '.');
     }
