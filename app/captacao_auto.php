@@ -214,12 +214,87 @@ function cap_auto_campaigns(int $limit = 20): array
     }
 }
 
+/**
+ * Cancela tudo o que a automação deixou aberto (usado no "Encerrar" e no "Zerar o histórico"):
+ *  - captações que ainda não começaram (na fila do cron): o worker não dispara mais;
+ *  - tarefas da extensão do WhatsApp na fila ou entregues: saem da fila (a extensão não
+ *    recebe mais). Se a extensão já estava executando uma, ela termina e o resultado
+ *    ainda é registrado;
+ *  - itens que ainda esperavam a vez: ficam "pulado" (automação encerrada);
+ *  - o popup "Captação em andamento" dessas captações fecha.
+ * Os cards continuam "Aguardando Captação" e podem ser captados de novo.
+ * @return array{tarefas:int, captacoes:int, itens:int}
+ */
+function cap_auto_cancel_open(int $campaignId, string $why = 'Automação encerrada.'): array
+{
+    cap_auto_ensure_schema();
+    $out = ['tarefas' => 0, 'captacoes' => 0, 'itens' => 0];
+    $why = mb_substr($why, 0, 200);
+    $runs = db()->prepare('SELECT DISTINCT run_id FROM cap_auto_items WHERE campaign_id = ? AND run_id IS NOT NULL');
+    $runs->execute([$campaignId]);
+    $runIds = array_values(array_filter(array_map('intval', $runs->fetchAll(PDO::FETCH_COLUMN))));
+    foreach (array_chunk($runIds, 200) as $chunk) {
+        $in = implode(',', array_fill(0, count($chunk), '?'));
+        // Extensão do WhatsApp: tarefas ainda abertas destas captações.
+        if (function_exists('wa_ext_tables_exist') && wa_ext_tables_exist()) {
+            $open = db()->prepare("SELECT id, run_id, dispatch_log_id FROM wa_extension_tasks
+                WHERE run_id IN ($in) AND type = 'captacao' AND status IN ('pendente','entregue','recebida','executando')");
+            $open->execute($chunk);
+            foreach ($open->fetchAll(PDO::FETCH_ASSOC) as $t) {
+                $u = db()->prepare("UPDATE wa_extension_tasks SET status = 'expirada', error = ?, finished_at = NOW(), phase = NULL
+                    WHERE id = ? AND status IN ('pendente','entregue','recebida','executando')");
+                $u->execute(['Cancelada: ' . $why, (int)$t['id']]);
+                $out['tarefas'] += $u->rowCount();
+                if ((int)$t['dispatch_log_id'] > 0) {
+                    db()->prepare("UPDATE demand_dispatch_logs SET dispatch_status = 'error', error_message = ? WHERE id = ? AND dispatch_status = 'queued'")
+                        ->execute([mb_strimwidth('Cancelada: ' . $why, 0, 255, '…'), (int)$t['dispatch_log_id']]);
+                }
+                db()->prepare("UPDATE demand_dispatch_runs SET status = 'failed', phase = 'cancelled', phase_message = ?, result_message = ?
+                    WHERE id = ? AND status IN ('queued','processing')")
+                    ->execute(['Cancelada: ' . $why, 'Captação cancelada: ' . $why, (int)$t['run_id']]);
+            }
+        }
+        // Captações que o cron ainda não começou: o worker vê "cancelled" e não dispara.
+        $q = db()->prepare("UPDATE demand_dispatch_runs SET status = 'failed', phase = 'cancelled', phase_message = ?, result_message = ?
+            WHERE id IN ($in) AND status = 'queued'");
+        $q->execute(array_merge(['Cancelada: ' . $why, 'Captação cancelada: ' . $why], $chunk));
+        $out['captacoes'] += $q->rowCount();
+    }
+    $it = db()->prepare("UPDATE cap_auto_items SET status = 'pulado', reason = ? WHERE campaign_id = ? AND status = 'pendente'");
+    $it->execute([$why, $campaignId]);
+    $out['itens'] = $it->rowCount();
+    return $out;
+}
+
+/** Quantas captações desta automação ainda estão abertas (fila do cron ou da extensão). */
+function cap_auto_open_count(int $campaignId): int
+{
+    try {
+        $sql = "SELECT COUNT(*) FROM demand_dispatch_runs r INNER JOIN cap_auto_items i ON i.run_id = r.id
+                WHERE i.campaign_id = ? AND r.status IN ('queued','processing')";
+        $st = db()->prepare($sql);
+        $st->execute([$campaignId]);
+        return (int)$st->fetchColumn();
+    } catch (Throwable $e) {
+        return 0;
+    }
+}
+
 /** pausar | retomar | parar */
 function cap_auto_set_status(int $id, string $action): void
 {
     cap_auto_ensure_schema();
     $c = cap_auto_campaign($id);
-    if ($c === null || in_array((string)$c['status'], ['concluida', 'parada'], true)) {
+    if ($c === null) {
+        return;
+    }
+    if (in_array((string)$c['status'], ['concluida', 'parada'], true)) {
+        // Já encerrada: "Encerrar" de novo só cancela o que ficou aberto.
+        if ($action === 'parar') {
+            $r = cap_auto_cancel_open($id, 'automação "' . (string)$c['name'] . '" encerrada.');
+            db()->prepare('UPDATE cap_auto_campaigns SET last_message = ? WHERE id = ?')
+                ->execute([mb_substr('Canceladas: ' . ($r['tarefas'] + $r['captacoes']) . ' captação(ões) que tinham ficado em aberto.', 0, 250), $id]);
+        }
         return;
     }
     if ($action === 'retomar') {
@@ -229,6 +304,10 @@ function cap_auto_set_status(int $id, string $action): void
         db()->prepare("UPDATE cap_auto_campaigns SET status = 'pausada' WHERE id = ?")->execute([$id]);
     } elseif ($action === 'parar') {
         db()->prepare("UPDATE cap_auto_campaigns SET status = 'parada', finished_at = ? WHERE id = ?")->execute([time(), $id]);
+        // Encerrar cancela também o que ficou aberto (fila do cron e da extensão).
+        $r = cap_auto_cancel_open($id, 'automação "' . (string)$c['name'] . '" encerrada.');
+        db()->prepare('UPDATE cap_auto_campaigns SET last_message = ? WHERE id = ?')
+            ->execute([mb_substr('Encerrada. Canceladas: ' . ($r['tarefas'] + $r['captacoes']) . ' captação(ões) em aberto e ' . $r['itens'] . ' que esperavam a vez.', 0, 250), $id]);
     }
 }
 
@@ -504,6 +583,14 @@ function cap_auto_reset_history(): int
 {
     cap_auto_ensure_schema();
     $n = (int)db()->query('SELECT COUNT(*) FROM cap_auto_campaigns')->fetchColumn();
+    // Antes de apagar: cancela o que as automações deixaram aberto (senão fica preso sem dono).
+    foreach (db()->query('SELECT id FROM cap_auto_campaigns')->fetchAll(PDO::FETCH_COLUMN) as $cid) {
+        try {
+            cap_auto_cancel_open((int)$cid, 'histórico das automações zerado.');
+        } catch (Throwable $e) {
+            error_log('[CAP_AUTO] cancelar ao zerar: ' . $e->getMessage());
+        }
+    }
     db()->exec('DELETE FROM cap_auto_items');
     db()->exec('DELETE FROM cap_auto_campaigns');
     return $n;

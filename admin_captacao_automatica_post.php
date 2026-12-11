@@ -23,7 +23,7 @@ try {
     if ($action === 'reset') {
         $n = cap_auto_reset_history();
         audit_log('delete', 'cap_auto_campaigns', 'todas', null, ['automacoes' => $n]);
-        $back('success', 'Histórico zerado: ' . $n . ' automação(ões) apagada(s). Os cards e grupos continuam.', '?novo=1');
+        $back('success', 'Histórico zerado: ' . $n . ' automação(ões) apagada(s) e as captações delas que estavam na fila foram canceladas. Os cards e grupos continuam.', '?novo=1');
     }
     if ($action === 'seed') {
         @set_time_limit(120);
@@ -50,7 +50,9 @@ try {
     }
     if (in_array($action, ['pausar', 'retomar', 'parar'], true)) {
         cap_auto_set_status($id, $action);
-        $msg = ['pausar' => 'Automação pausada.', 'retomar' => 'Automação rodando: a próxima captação sai no próximo minuto.', 'parar' => 'Automação encerrada.'][$action];
+        $after = $action === 'parar' ? (cap_auto_campaign($id)['last_message'] ?? '') : '';
+        $msg = ['pausar' => 'Automação pausada.', 'retomar' => 'Automação rodando: a próxima captação sai no próximo minuto.',
+            'parar' => 'Automação encerrada. ' . (string)$after][$action];
         $back('success', $msg, '?id=' . $id);
     }
     if ($action === 'horario_livre' || $action === 'horario_comercial') {

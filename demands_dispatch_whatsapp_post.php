@@ -396,11 +396,15 @@ if ($DISPATCH_WORKER_MODE) {
     // Sem sessão HTTP: injeta o usuário do run para que auth_user_id() funcione
     // nas gravações de autoria (assumed_by, status logs, dispatch logs).
     demand_dispatch_ensure_run_columns();
-    $runRow = db()->prepare('SELECT demand_id, sub_request_id, created_by_user_id, dispatch_scope FROM demand_dispatch_runs WHERE id = :id');
+    $runRow = db()->prepare('SELECT demand_id, sub_request_id, created_by_user_id, dispatch_scope, phase FROM demand_dispatch_runs WHERE id = :id');
     $runRow->execute(['id' => $DISPATCH_RUN_ID]);
     $runData = $runRow->fetch();
     if (!$runData) {
         // Nada a fazer: run inexistente.
+        return;
+    }
+    if ((string)($runData['phase'] ?? '') === 'cancelled') {
+        // Cancelada antes de começar (ex.: "Encerrar" na Captação automática): não dispara.
         return;
     }
     $dispatchScope = (string)($runData['dispatch_scope'] ?? 'city') === 'state' ? 'state' : 'city';

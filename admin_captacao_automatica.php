@@ -158,9 +158,12 @@ if ($camp && $report) {
         $btn('retomar', '▶ Começar / retomar', 'btnPrimary');
     }
     if (in_array((string)$camp['status'], ['rodando', 'pausada'], true)) {
-        $btn('parar', '⏹ Encerrar', '', 'Encerrar esta automação? As captações já feitas continuam.');
+        $btn('parar', '⏹ Encerrar', '', 'Encerrar esta automação? As captações já feitas continuam. As que ainda estão na fila (do sistema ou da extensão) são canceladas.');
         $btn(!empty($camp['any_hour']) ? 'horario_comercial' : 'horario_livre',
             !empty($camp['any_hour']) ? '🕗 Voltar ao horário de envio' : '🌙 Rodar fora do horário (teste)');
+    } elseif (($openN = cap_auto_open_count((int)$camp['id'])) > 0) {
+        // Já encerrada, mas com captação presa na fila (ex.: extensão de outro número).
+        $btn('parar', '⏹ Cancelar ' . $openN . ' captação(ões) em aberto', '', 'Cancelar as captações desta automação que ainda estão na fila? Os cards voltam a poder ser captados.');
     }
     echo '<span class="caCheck" style="font-size:13px;white-space:nowrap"><input type="checkbox" id="caAuto" checked><label for="caAuto" style="display:inline;margin:0;font-size:13px;font-weight:600;cursor:pointer">Atualizar sozinho</label></span>';
     echo '</div></div>';
