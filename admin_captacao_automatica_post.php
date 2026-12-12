@@ -27,13 +27,18 @@ try {
     }
     if ($action === 'seed') {
         @set_time_limit(120);
-        $r = cap_auto_seed_cards((int)($_POST['single'] ?? 0), (int)($_POST['multi'] ?? 0));
+        $onlyExisting = !empty($_POST['only_existing']);
+        $r = cap_auto_seed_cards((int)($_POST['single'] ?? 0), (int)($_POST['multi'] ?? 0), $onlyExisting);
+        if ($r['error'] !== '') {
+            $back('error', $r['error'], '?novo=1');
+        }
         if ($r['created'] === 0) {
             $back('error', 'Informe quantos cards criar.', '?novo=1');
         }
         audit_log('create', 'demands', 'cards de teste', null, ['cards' => $r['created'], 'especialidades_multi' => $r['subs']]);
         $back('success', $r['created'] . ' card(s) de teste criados (' . $r['first'] . ' até ' . $r['last'] . ').'
             . ($r['subs'] > 0 ? ' ' . $r['subs'] . ' especialidade(s) nos multidisciplinares.' : '')
+            . ($onlyExisting ? ' Todos nos ' . $r['groups'] . ' grupo(s) que já existem (nenhum grupo novo).' : '')
             . ' Agora crie a automação abaixo com o filtro "' . CAP_AUTO_SEED_PREFIX . '".', '?novo=1&filtro=' . rawurlencode(CAP_AUTO_SEED_PREFIX));
     }
     if ($action === 'create') {

@@ -614,16 +614,69 @@ function cap_auto_seed_next_number(): int
 }
 
 /**
+ * Grupos da extensão que já existem no WhatsApp (ativos, com gid) e cujo número dono falou
+ * com o sistema nos últimos 2 dias. Card nesses locais cai no grupo existente (não cria grupo).
+ * @return array<int, array{specialty:string, city:string, state:string, zone:?string, name:string, owner:string}>
+ */
+function cap_auto_seed_group_targets(): array
+{
+    if (!function_exists('wa_ext_tables_exist') || !wa_ext_tables_exist()) {
+        return [];
+    }
+    try {
+        $rows = db()->query("SELECT g.name, g.specialty, g.city, g.state, g.zone, g.owner_phone
+            FROM whatsapp_groups g
+            INNER JOIN wa_extension_devices d ON d.phone = g.owner_phone AND d.last_claim_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)
+            WHERE g.via = 'extensao' AND g.status = 'active' AND g.evolution_group_jid IS NOT NULL AND g.evolution_group_jid <> ''
+              AND COALESCE(g.specialty, '') <> '' AND COALESCE(g.city, '') <> '' AND COALESCE(g.state, '') <> ''
+            ORDER BY g.id ASC")->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {
+        return [];
+    }
+    $out = [];
+    $seen = [];
+    foreach ($rows as $r) {
+        $zone = trim((string)($r['zone'] ?? '')) !== '' ? (string)$r['zone'] : null;
+        $k = mb_strtolower($r['specialty'] . '|' . $r['city'] . '|' . $r['state'] . '|' . (string)$zone);
+        if (isset($seen[$k])) {
+            continue;
+        }
+        $seen[$k] = true;
+        $out[] = ['specialty' => (string)$r['specialty'], 'city' => (string)$r['city'], 'state' => strtoupper((string)$r['state']),
+            'zone' => $zone, 'name' => (string)$r['name'], 'owner' => (string)$r['owner_phone']];
+    }
+    return $out;
+}
+
+/**
  * Cria cards de teste "Aguardando Captação" no Rio de Janeiro (4 zonas), como os lotes
  * [TESTE 41-120]: $single com uma especialidade e $multi multidisciplinares (2 a 4
  * especialidades). Sem Enfermagem/Técnico de Enfermagem na Zona Sul. Só insere.
+ * $onlyExisting: só especialidade + local de grupos que já existem (cap_auto_seed_group_targets),
+ * para testar envio em grupo existente sem criar grupo novo.
  *
- * @return array{created:int, first:string, last:string, subs:int}
+ * @return array{created:int, first:string, last:string, subs:int, groups:int, error:string}
  */
-function cap_auto_seed_cards(int $single, int $multi): array
+function cap_auto_seed_cards(int $single, int $multi, bool $onlyExisting = false): array
 {
     $single = max(0, min(200, $single));
     $multi = max(0, min(200, $multi));
+    $targets = $onlyExisting ? cap_auto_seed_group_targets() : [];
+    if ($onlyExisting && !$targets) {
+        return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => 0,
+            'error' => 'Nenhum grupo já criado pela extensão de um número conectado (nos últimos 2 dias). Faça antes uma captação que crie os grupos, ou desmarque "Só nos grupos que já existem".'];
+    }
+    // Multidisciplinar só com especialidades que têm grupo no MESMO local.
+    $byPlace = [];
+    foreach ($targets as $t) {
+        $byPlace[$t['city'] . '|' . $t['state'] . '|' . (string)$t['zone']][] = $t;
+    }
+    $multiPlaces = array_values(array_filter($byPlace, static fn($l) => count($l) >= 2));
+    if ($onlyExisting && !$multiPlaces) {
+        // Nenhum local com 2+ grupos: os "multidisciplinares" viram cards de 1 especialidade.
+        $single += $multi;
+        $multi = 0;
+    }
     $places = [
         'Centro' => [['Centro', 'Rua do Riachuelo', '20230010'], ['Lapa', 'Rua do Lavradio', '20230070'], ['Catumbi', 'Rua Frei Caneca', '20211010'], ['Glória', 'Rua Santo Amaro', '22211230']],
         'Zona Sul' => [['Copacabana', 'Rua Barata Ribeiro', '22040002'], ['Botafogo', 'Rua Voluntários da Pátria', '22270010'], ['Flamengo', 'Rua Marquês de Abrantes', '22230061'], ['Ipanema', 'Rua Visconde de Pirajá', '22410003']],
@@ -673,19 +726,41 @@ function cap_auto_seed_cards(int $single, int $multi): array
     $total = $single + $multi;
     for ($i = 0; $i < $total; $i++, $n++) {
         $isMulti = $i >= $single;
-        $zone = $zones[$i % 4];
-        [$bairro, $rua, $cep] = $places[$zone][intdiv($i, 4) % 4];
-        $allowed = $zone === 'Zona Sul' ? array_values(array_diff($specNames, ['Enfermagem', 'Técnico de Enfermagem'])) : $specNames;
-        $count = $isMulti ? 2 + ($i % 3) : 1;
-        $chosen = [];
-        for ($k = 0; $k < min($count, count($allowed)); $k++) {
-            $chosen[] = $allowed[($i * 2 + $k) % count($allowed)];
+        $city = 'Rio de Janeiro';
+        $uf = 'RJ';
+        if ($onlyExisting) {
+            // Especialidade(s) e local de grupo que já existe: a captação cai nele.
+            $place = $isMulti ? $multiPlaces[($i - $single) % count($multiPlaces)] : [$targets[$i % count($targets)]];
+            $zone = $place[0]['zone'];
+            $city = $place[0]['city'];
+            $uf = $place[0]['state'];
+            $count = $isMulti ? min(count($place), 2 + ($i % 3)) : 1;
+            $chosen = [];
+            for ($k = 0; $k < $count; $k++) {
+                $chosen[] = $place[($i + $k) % count($place)]['specialty'];
+            }
+            [$bairro, $rua, $cep] = ($zone !== null && isset($places[$zone]) && $city === 'Rio de Janeiro')
+                ? $places[$zone][intdiv($i, 4) % 4]
+                : ['Centro', 'Rua de Teste', '00000000'];
+        } else {
+            $zone = $zones[$i % 4];
+            [$bairro, $rua, $cep] = $places[$zone][intdiv($i, 4) % 4];
+            $allowed = $zone === 'Zona Sul' ? array_values(array_diff($specNames, ['Enfermagem', 'Técnico de Enfermagem'])) : $specNames;
+            $count = $isMulti ? 2 + ($i % 3) : 1;
+            $chosen = [];
+            for ($k = 0; $k < min($count, count($allowed)); $k++) {
+                $chosen[] = $allowed[($i * 2 + $k) % count($allowed)];
+            }
+        }
+        // Especialidade de grupo existente que não está na lista de exemplos: texto genérico.
+        foreach ($chosen as $s) {
+            $specs[$s] = $specs[$s] ?? ['1x_semana', 400.00, $s . ' 1x por semana', 'Atendimento domiciliar de ' . $s . '.'];
         }
         $name = $first[$i % count($first)] . ' ' . $last[($i * 3) % count($last)] . ' ' . $last[($i * 5 + 7) % count($last)];
         [$age, $quadro, $hd] = $cases[$i % count($cases)];
         $num = (string)(100 + ($i * 37) % 1900);
         $compl = ['Apto 201', 'Casa 2', null, 'Fundos', 'Apto 1003, Bloco B'][$i % 5];
-        $address = $rua . ', ' . $num . ($compl ? ' - ' . $compl : '') . ' - ' . $bairro . ' - Rio de Janeiro/RJ - CEP ' . substr($cep, 0, 5) . '-' . substr($cep, 5);
+        $address = $rua . ', ' . $num . ($compl ? ' - ' . $compl : '') . ' - ' . $bairro . ' - ' . $city . '/' . $uf . ' - CEP ' . substr($cep, 0, 5) . '-' . substr($cep, 5);
         $insurer = $insurers[$i % count($insurers)];
         $pad = implode(' + ', array_map(static fn($s) => $specs[$s][2], $chosen));
         $label = sprintf('%03d', $n);
@@ -695,7 +770,7 @@ function cap_auto_seed_cards(int $single, int $multi): array
         $dId = $insertRow('demands', [
             'title' => $title, 'patient_name' => $name, 'specialty' => $chosen[0], 'frequency' => $main[0],
             'urgency' => $urg[$i % 4], 'procedure_value' => $value, 'status' => 'aguardando_captacao',
-            'location_city' => 'Rio de Janeiro', 'location_state' => 'RJ', 'location_street' => $rua, 'location_number' => $num,
+            'location_city' => $city, 'location_state' => $uf, 'location_street' => $rua, 'location_number' => $num,
             'location_complement' => $compl, 'location_neighborhood' => $bairro, 'location_zip' => $cep, 'location_zone' => $zone,
             'location_raw' => $address, 'origin_email' => 'lucas.vacari+operadora@lrvweb.com.br',
             'ai_summary' => 'Paciente de ' . $age . ' anos, ' . $quadro . ".\n\nServiços: " . str_replace(' + ', ', ', $pad) . ".\n\nConvênio " . $insurer . '.',
@@ -708,7 +783,7 @@ function cap_auto_seed_cards(int $single, int $multi): array
             foreach ($chosen as $j => $s) {
                 $insertRow('demand_sub_requests', [
                     'demand_id' => $dId, 'specialty' => $s, 'description' => $specs[$s][3],
-                    'location_city' => 'Rio de Janeiro', 'location_state' => 'RJ', 'location_street' => $rua, 'location_neighborhood' => $bairro,
+                    'location_city' => $city, 'location_state' => $uf, 'location_street' => $rua, 'location_neighborhood' => $bairro,
                     'location_number' => $num, 'location_complement' => $compl, 'procedure_value' => $specs[$s][1],
                     'urgency' => $urg[($i + $j) % 4], 'frequency' => $specs[$s][0], 'status' => 'pendente',
                 ], $sCols);
@@ -719,5 +794,5 @@ function cap_auto_seed_cards(int $single, int $multi): array
         $firstTitle = $firstTitle ?: $title;
         $lastTitle = $title;
     }
-    return ['created' => $created, 'first' => $firstTitle, 'last' => $lastTitle, 'subs' => $subsTotal];
+    return ['created' => $created, 'first' => $firstTitle, 'last' => $lastTitle, 'subs' => $subsTotal, 'groups' => count($targets), 'error' => ''];
 }

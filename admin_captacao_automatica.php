@@ -29,6 +29,7 @@ $extSeedLeft = (int)(function () {
     return $st->fetchColumn();
 })();
 $defaultFilter = $extSeedLeft > 0 ? CAP_AUTO_SEED_PREFIX : '[TESTE';
+$seedGroups = cap_auto_seed_group_targets();
 $preview = $showForm ? cap_auto_candidates((string)($_GET['filtro'] ?? $defaultFilter), true, CAP_AUTO_MAX_ITEMS) : [];
 
 $fmt = static fn(int $ts): string => $ts > 0 ? (date('d/m') === date('d/m', $ts) ? date('H:i:s', $ts) : date('d/m H:i', $ts)) : '—';
@@ -56,6 +57,7 @@ echo '<style>
 .caSmall{font-size:12px;color:hsl(var(--muted-foreground));margin-top:2px;overflow-wrap:anywhere}
 .caWarn{background:#fee2e2}
 .caForms form{margin:0}
+.caSeedOnly{flex-basis:100%;margin-top:2px}
 @media (max-width:760px){
   .caTable thead{display:none}
   .caTable,.caTable tbody,.caTable tr,.caTable td{display:block;width:100%}
@@ -89,8 +91,18 @@ echo '<form method="post" action="/admin_captacao_automatica_post.php" class="ca
     . '<input type="hidden" name="action" value="seed">'
     . '<label style="max-width:170px">Cards com 1 especialidade<input type="number" name="single" min="0" max="200" value="20"></label>'
     . '<label style="max-width:170px">Multidisciplinares<input type="number" name="multi" min="0" max="200" value="20"></label>'
-    . '<button class="btn btnPrimary" type="submit">➕ Criar cards de teste</button></form>';
-echo '</div></section>';
+    . '<button class="btn btnPrimary" type="submit">➕ Criar cards de teste</button>'
+    . '<label class="caCheck caSeedOnly"><input type="checkbox" name="only_existing" value="1"' . ($seedGroups ? ' checked' : ' disabled') . '> Só nos grupos que já existem (não cria grupo novo)</label></form>';
+echo '</div>';
+if ($seedGroups) {
+    $gNames = array_map(static fn($g) => $g['name'], $seedGroups);
+    echo '<div class="caSmall" style="margin-top:8px">Marcado: os cards usam só a especialidade e o local de ' . count($seedGroups) . ' grupo(s) que já existem, '
+        . 'de número conectado à extensão: ' . h(implode(' · ', array_slice($gNames, 0, 12))) . (count($gNames) > 12 ? ' · …' : '') . '. '
+        . 'Multidisciplinar só junta especialidades que têm grupo no mesmo local.</div>';
+} else {
+    echo '<div class="caSmall" style="margin-top:8px">"Só nos grupos que já existem" fica disponível quando houver grupo criado pela extensão de um número conectado (últimos 2 dias).</div>';
+}
+echo '</section>';
 
 // ---------- Nova automação ----------
 if ($showForm) {
