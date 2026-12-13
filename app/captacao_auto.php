@@ -786,6 +786,23 @@ function cap_auto_seed_cards(int $single, int $multi, string $mode = 'random'): 
     $last = ['Albuquerque', 'Barreto', 'Cardoso', 'Damasceno', 'Esteves', 'Figueiredo', 'Guimarães', 'Henriques', 'Irineu', 'Junqueira', 'Lacerda', 'Macedo', 'Nogueira', 'Oliveira', 'Peixoto', 'Quintana'];
     $insurers = ['Unimed', 'Bradesco Saúde', 'SulAmérica', 'Amil', 'Porto Seguro Saúde'];
     $urg = ['normal', 'normal', 'urgente', 'baixa'];
+    // Endereço de exemplo fora do Rio (o bairro casa com a zona do card).
+    $otherPlaces = [
+        'São Paulo' => [
+            'Centro' => ['Bela Vista', 'Rua Treze de Maio', '01327000'], 'Zona Norte' => ['Santana', 'Rua Voluntários da Pátria', '02011000'],
+            'Zona Sul' => ['Vila Mariana', 'Rua Domingos de Morais', '04010100'], 'Zona Leste' => ['Tatuapé', 'Rua Tuiuti', '03081000'],
+            'Zona Oeste' => ['Pinheiros', 'Rua dos Pinheiros', '05422000'],
+        ],
+        'Niterói' => ['' => ['Icaraí', 'Rua Gavião Peixoto', '24230100']],
+        'Campinas' => ['' => ['Cambuí', 'Rua Coronel Quirino', '13025000']],
+        'Santos' => ['' => ['Gonzaga', 'Avenida Ana Costa', '11060000']],
+    ];
+    $addrFor = static function (string $city, ?string $zone, int $k) use (&$places, $otherPlaces): array {
+        if ($city === 'Rio de Janeiro' && $zone !== null && isset($places[$zone])) {
+            return $places[$zone][$k % 4];
+        }
+        return $otherPlaces[$city][(string)$zone] ?? ['Centro', 'Rua de Teste', '00000000'];
+    };
 
     $dCols = array_map('strval', db()->query('SHOW COLUMNS FROM demands')->fetchAll(PDO::FETCH_COLUMN));
     $hasSubs = (bool)db()->query("SHOW TABLES LIKE 'demand_sub_requests'")->fetch();
@@ -823,9 +840,7 @@ function cap_auto_seed_cards(int $single, int $multi, string $mode = 'random'): 
             $city = $t['city'];
             $uf = $t['state'];
             $chosen = [$t['specialty']];
-            [$bairro, $rua, $cep] = ($zone !== null && isset($places[$zone]) && $city === 'Rio de Janeiro')
-                ? $places[$zone][$i % 4]
-                : ['Centro', 'Rua de Teste', '00000000'];
+            [$bairro, $rua, $cep] = $addrFor($city, $zone, $i);
         } elseif ($onlyExisting) {
             if ($alternate) {
                 // Nos grupos que já existem, 1 especialidade e multidisciplinar se intercalam.
@@ -845,9 +860,7 @@ function cap_auto_seed_cards(int $single, int $multi, string $mode = 'random'): 
             for ($k = 0; $k < $count; $k++) {
                 $chosen[] = $place[($i + $k) % count($place)]['specialty'];
             }
-            [$bairro, $rua, $cep] = ($zone !== null && isset($places[$zone]) && $city === 'Rio de Janeiro')
-                ? $places[$zone][intdiv($i, 4) % 4]
-                : ['Centro', 'Rua de Teste', '00000000'];
+            [$bairro, $rua, $cep] = $addrFor($city, $zone, intdiv($i, 4));
         } else {
             $zone = $zones[$i % 4];
             [$bairro, $rua, $cep] = $places[$zone][intdiv($i, 4) % 4];
