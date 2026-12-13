@@ -47,6 +47,8 @@ const WA_EXT_LIMIT_DEFAULTS = [
     'warmup_skip' => 1,
     // 1 = SEM o teto de grupos novos por dia (padrão). 0 = vale o groups_day.
     'groups_day_skip' => 1,
+    // 1 = SEM o teto de pessoas colocadas em grupos por dia (padrão). 0 = vale o adds_day.
+    'adds_day_skip' => 1,
     'suspend_hours' => 24,     // suspensão depois de restrição (liberação manual)
 ];
 
@@ -89,12 +91,12 @@ function wa_ext_limits_save(array $in): void
         'gap_min_sec' => [60, 3600], 'gap_max_sec' => [60, 7200], 'task_gap_min_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'task_gap_max_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'groups_hour' => [1, 30], 'groups_day' => [1, 60],
         'adds_day' => [1, 600], 'people_per_task' => [1, 10], 'invites_day' => [0, 100], 'invite_person_days' => [1, 60],
         'action_min_ms' => [1000, 60000], 'action_max_ms' => [1000, 120000], 'hour_start' => [0, 23], 'hour_end' => [1, 24],
-        'warmup_skip' => [0, 1], 'groups_day_skip' => [0, 1], 'suspend_hours' => [1, 168],
+        'warmup_skip' => [0, 1], 'groups_day_skip' => [0, 1], 'adds_day_skip' => [0, 1], 'suspend_hours' => [1, 168],
     ];
     $vals = [];
     foreach ($ranges as $k => [$lo, $hi]) {
         // Caixa de marcar: desmarcada não vem no formulário (= 0).
-        $v = array_key_exists($k, $in) ? (int)$in[$k] : (in_array($k, ['warmup_skip', 'groups_day_skip'], true) ? 0 : wa_ext_limit($k));
+        $v = array_key_exists($k, $in) ? (int)$in[$k] : (in_array($k, ['warmup_skip', 'groups_day_skip', 'adds_day_skip'], true) ? 0 : wa_ext_limit($k));
         $vals[$k] = max($lo, min($hi, $v));
     }
     if ($vals['gap_max_sec'] < $vals['gap_min_sec']) {
@@ -317,6 +319,12 @@ function wa_ext_day_cap_on(): bool
     return wa_ext_limit('groups_day_skip') !== 1;
 }
 
+/** Teto de pessoas colocadas em grupos por dia ligado? (Padrão: desligado.) */
+function wa_ext_adds_cap_on(): bool
+{
+    return wa_ext_limit('adds_day_skip') !== 1;
+}
+
 /**
  * Teto de grupos do dia, com o aquecimento do número (se ligado).
  * Sem teto diário e sem aquecimento: PHP_INT_MAX (sem limite por dia).
@@ -482,7 +490,7 @@ function wa_ext_gate(string $phone, string $kind = 'create', bool $ignoreHours =
             return $no('cap_reached', 3600, 'Teto de ' . $dayCap . ' grupos novos por dia do número ' . $phone . ' atingido' . ($byWarmup ? ' (aquecimento do número)' : '') . '. O próximo sai quando o dia liberar.');
         }
     }
-    if ($c['adds_day'] >= wa_ext_limit('adds_day')) {
+    if (wa_ext_adds_cap_on() && $c['adds_day'] >= wa_ext_limit('adds_day')) {
         return $no('cap_reached', 3600, 'Teto de ' . wa_ext_limit('adds_day') . ' pessoas adicionadas por dia do número ' . $phone . ' atingido.');
     }
     return ['ok' => true, 'reason' => '', 'wait' => 0, 'message' => ''];

@@ -131,7 +131,7 @@ $fields = [
     ['groups_hour', 'Grupos criados por hora', ''],
     ['groups_day', 'Grupos criados por dia (24 h)', 'Só vale com "Sem teto de grupos por dia" desmarcado'],
     ['people_per_task', 'Pessoas por captação', 'Criação + adição; não passe de 10'],
-    ['adds_day', 'Pessoas colocadas em grupos por dia', ''],
+    ['adds_day', 'Pessoas colocadas em grupos por dia', 'Só vale com "Sem teto de pessoas por dia" desmarcado'],
     ['invites_day', 'Convites no privado por dia', ''],
     ['invite_person_days', 'Mesma pessoa recebe convite a cada (dias)', 'Vale para qualquer grupo'],
     ['action_min_ms', 'Pausa mínima entre ações da tarefa (ms)', 'Adicionar, convidar, enviar'],
@@ -150,6 +150,9 @@ echo '</div>';
 echo '<label class="xMode"><input type="checkbox" name="lim[groups_day_skip]" value="1"' . ($lim['groups_day_skip'] ? ' checked' : '') . '><span>Sem teto de grupos por dia'
     . '<span class="xSmall" style="display:block;font-weight:400">Marcado: o número cria quantos grupos novos precisar no dia (continuam valendo os grupos por hora, o intervalo entre grupos e as pausas). '
     . 'Desmarcado: no máximo o valor de "Grupos criados por dia" a cada 24 h.</span></span></label>';
+echo '<label class="xMode"><input type="checkbox" name="lim[adds_day_skip]" value="1"' . ($lim['adds_day_skip'] ? ' checked' : '') . '><span>Sem teto de pessoas por dia'
+    . '<span class="xSmall" style="display:block;font-weight:400">Marcado: o número coloca quantas pessoas precisar nos grupos no dia (continuam valendo as pessoas por captação e as pausas). '
+    . 'Desmarcado: no máximo o valor de "Pessoas colocadas em grupos por dia" a cada 24 h.</span></span></label>';
 echo '<label class="xMode"><input type="checkbox" name="lim[warmup_skip]" value="1"' . ($lim['warmup_skip'] ? ' checked' : '') . '><span>Sem o limite de aquecimento (5 grupos por dia no começo)'
     . '<span class="xSmall" style="display:block;font-weight:400">Marcado: o número cria grupos até o teto do dia desde o primeiro dia. '
     . 'Desmarcado: número novo ou liberado depois de restrição cria no máximo 5 grupos por dia nos dias 1 e 2 e 10 nos dias 3 a 5, depois o teto do dia.</span></span></label>';
@@ -185,7 +188,7 @@ if (!$devices) {
             $safe .= '<span class="xTag xOk">Pode captar</span>';
         }
         $dayCapS = wa_ext_groups_day_cap($dev ?: null);
-        $safe .= '<div class="xSmall">24 h: ' . (int)$cnt['groups_day'] . ($dayCapS === PHP_INT_MAX ? ' grupos novos (sem teto)' : '/' . $dayCapS . ' grupos novos') . ' · ' . (int)$cnt['adds_day'] . '/' . wa_ext_limit('adds_day') . ' pessoas · '
+        $safe .= '<div class="xSmall">24 h: ' . (int)$cnt['groups_day'] . ($dayCapS === PHP_INT_MAX ? ' grupos novos (sem teto)' : '/' . $dayCapS . ' grupos novos') . ' · ' . (int)$cnt['adds_day'] . (wa_ext_adds_cap_on() ? '/' . wa_ext_limit('adds_day') . ' pessoas' : ' pessoas (sem teto)') . ' · '
             . (int)$cnt['invites_day'] . '/' . wa_ext_limit('invites_day') . ' convites · última hora: ' . (int)$cnt['groups_hour'] . '/' . wa_ext_limit('groups_hour') . ' grupos</div>';
         $cool = max((int)($dev['cooldown_s'] ?? 0), (int)($dev['ext_create_s'] ?? 0));
         $pauseS = wa_ext_task_pause($dev ?: null);
