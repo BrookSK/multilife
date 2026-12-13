@@ -649,22 +649,105 @@ function cap_auto_seed_group_targets(): array
 }
 
 /**
+ * Especialidade + local que ainda NÃO têm grupo da extensão, mas têm profissional que entraria
+ * no grupo (no modo de teste, só profissional de teste). Card nesses locais faz a extensão criar
+ * um grupo novo (só o primeiro: os seguintes do mesmo local já caem no grupo criado).
+ * Locais: Rio de Janeiro + as cidades dos profissionais de teste, em cada zona da cidade.
+ * @return array<int, array{specialty:string, city:string, state:string, zone:?string, phones:int}>
+ */
+function cap_auto_seed_new_group_targets(): array
+{
+    if (!function_exists('wa_ext_find_group') || !function_exists('dispatch_collect_professionals')) {
+        return [];
+    }
+    $testMode = (string)admin_setting_get('feature.captacao_test_mode', '0') === '1';
+    $specs = ['Fisioterapia', 'Fonoaudiologia', 'Enfermagem', 'Técnico de Enfermagem', 'Nutrição', 'Psicologia'];
+    $places = [['Rio de Janeiro', 'RJ']];
+    try {
+        $rows = db()->query("SELECT DISTINCT u.specialty, u.city, u.state FROM users u
+            INNER JOIN user_roles ur ON ur.user_id = u.id INNER JOIN roles r ON r.id = ur.role_id
+            WHERE u.status = 'active' AND r.slug = 'profissional' AND u.phone IS NOT NULL AND u.phone <> ''"
+            . ($testMode ? ' AND u.is_test_professional = 1' : ''))->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {
+        $rows = [];
+    }
+    if ($testMode) {
+        // Especialidades e cidades dos profissionais de teste também valem.
+        $keys = array_map('specialty_key', $specs);
+        foreach ($rows as $r) {
+            $s = trim((string)($r['specialty'] ?? ''));
+            if ($s !== '' && !in_array(specialty_key($s), $keys, true)) {
+                $specs[] = $s;
+                $keys[] = specialty_key($s);
+            }
+            $c = trim((string)($r['city'] ?? ''));
+            $uf = strtoupper(trim((string)($r['state'] ?? '')));
+            if ($c !== '' && $uf !== '') {
+                $places[] = [$c, $uf];
+            }
+        }
+    }
+    $seenPlace = [];
+    $out = [];
+    foreach ($places as [$city, $uf]) {
+        $pk = location_city_key($city, $uf);
+        if (isset($seenPlace[$pk])) {
+            continue;
+        }
+        $seenPlace[$pk] = true;
+        $zones = location_zone_options($city, $uf) ?: [null];
+        foreach ($zones as $zone) {
+            foreach ($specs as $spec) {
+                if (wa_ext_find_group($spec, $city, $uf, $zone) !== null) {
+                    continue;
+                }
+                $n = count(dispatch_collect_professionals($spec, $city, $uf, $zone, $testMode)['phones']);
+                if ($n === 0) {
+                    continue;
+                }
+                $out[] = ['specialty' => $spec, 'city' => $city, 'state' => $uf, 'zone' => $zone, 'phones' => $n];
+            }
+        }
+    }
+    // Enfermagem e Técnico de Enfermagem caem no mesmo grupo: fica só o primeiro de cada local.
+    $seen = [];
+    return array_values(array_filter($out, static function ($t) use (&$seen) {
+        $k = specialty_key($t['specialty']) . '|' . location_city_key($t['city'], $t['state']) . '|' . (string)$t['zone'];
+        if (isset($seen[$k])) {
+            return false;
+        }
+        $seen[$k] = true;
+        return true;
+    }));
+}
+
+/**
  * Cria cards de teste "Aguardando Captação" no Rio de Janeiro (4 zonas), como os lotes
  * [TESTE 41-120]: $single com uma especialidade e $multi multidisciplinares (2 a 4
  * especialidades). Sem Enfermagem/Técnico de Enfermagem na Zona Sul. Só insere.
- * $onlyExisting: só especialidade + local de grupos que já existem (cap_auto_seed_group_targets),
+ * $mode 'existing': só especialidade + local de grupos que já existem (cap_auto_seed_group_targets),
  * para testar envio em grupo existente sem criar grupo novo.
+ * $mode 'alternate': um card em grupo que já existe, o próximo num local sem grupo
+ * (cap_auto_seed_new_group_targets: a extensão cria o grupo), e assim por diante. Quando acabam
+ * os locais sem grupo, os cards seguintes vão para os grupos que já existem.
  *
- * @return array{created:int, first:string, last:string, subs:int, groups:int, error:string}
+ * @return array{created:int, first:string, last:string, subs:int, groups:int, new_groups:int, error:string}
  */
-function cap_auto_seed_cards(int $single, int $multi, bool $onlyExisting = false): array
+function cap_auto_seed_cards(int $single, int $multi, string $mode = 'random'): array
 {
-    $single = max(0, min(200, $single));
-    $multi = max(0, min(200, $multi));
+    $single = max(0, min(CAP_AUTO_MAX_ITEMS, $single));
+    $multi = max(0, min(CAP_AUTO_MAX_ITEMS, $multi));
+    $alternate = $mode === 'alternate';
+    $onlyExisting = $mode === 'existing' || $alternate;
     $targets = $onlyExisting ? cap_auto_seed_group_targets() : [];
+    $newTargets = $alternate ? cap_auto_seed_new_group_targets() : [];
     if ($onlyExisting && !$targets) {
-        return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => 0,
-            'error' => 'Nenhum grupo já criado pela extensão de um número conectado (nos últimos 2 dias). Faça antes uma captação que crie os grupos, ou desmarque "Só nos grupos que já existem".'];
+        return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => 0, 'new_groups' => 0,
+            'error' => 'Nenhum grupo já criado pela extensão de um número conectado (nos últimos 2 dias). Faça antes uma captação que crie os grupos, ou escolha "Espalhar pelo Rio".'];
+    }
+    if ($alternate && !$newTargets) {
+        return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => count($targets), 'new_groups' => 0,
+            'error' => 'Não há especialidade + local sem grupo com profissional (de teste, com o modo de teste ligado) para entrar no grupo novo. Cadastre profissional de teste em outra zona ou cidade, ou escolha "Só nos grupos que já existem".'];
     }
     // Multidisciplinar só com especialidades que têm grupo no MESMO local.
     $byPlace = [];
@@ -724,13 +807,36 @@ function cap_auto_seed_cards(int $single, int $multi, bool $onlyExisting = false
     $firstTitle = '';
     $lastTitle = '';
     $total = $single + $multi;
+    $newUsed = 0;
+    $existingSlot = 0;
+    $multiLeft = $multi;
     for ($i = 0; $i < $total; $i++, $n++) {
         $isMulti = $i >= $single;
+        $useNew = $alternate && $i % 2 === 1 && $newUsed < count($newTargets);
         $city = 'Rio de Janeiro';
         $uf = 'RJ';
-        if ($onlyExisting) {
+        if ($useNew) {
+            // Local sem grupo: a captação faz a extensão criar o grupo.
+            $t = $newTargets[$newUsed++];
+            $isMulti = false;
+            $zone = $t['zone'];
+            $city = $t['city'];
+            $uf = $t['state'];
+            $chosen = [$t['specialty']];
+            [$bairro, $rua, $cep] = ($zone !== null && isset($places[$zone]) && $city === 'Rio de Janeiro')
+                ? $places[$zone][$i % 4]
+                : ['Centro', 'Rua de Teste', '00000000'];
+        } elseif ($onlyExisting) {
+            if ($alternate) {
+                // Nos grupos que já existem, 1 especialidade e multidisciplinar se intercalam.
+                $slot = $existingSlot++;
+                $isMulti = $multiLeft > 0 && ($slot % 2 === 1 || $total - $i <= $multiLeft);
+                $multiLeft -= $isMulti ? 1 : 0;
+            } else {
+                $slot = $isMulti ? $i - $single : $i;
+            }
             // Especialidade(s) e local de grupo que já existe: a captação cai nele.
-            $place = $isMulti ? $multiPlaces[($i - $single) % count($multiPlaces)] : [$targets[$i % count($targets)]];
+            $place = $isMulti ? $multiPlaces[$slot % count($multiPlaces)] : [$targets[$slot % count($targets)]];
             $zone = $place[0]['zone'];
             $city = $place[0]['city'];
             $uf = $place[0]['state'];
@@ -764,7 +870,7 @@ function cap_auto_seed_cards(int $single, int $multi, bool $onlyExisting = false
         $insurer = $insurers[$i % count($insurers)];
         $pad = implode(' + ', array_map(static fn($s) => $specs[$s][2], $chosen));
         $label = sprintf('%03d', $n);
-        $title = '[TESTE EXT ' . $label . '] ' . ($isMulti ? 'Multidisciplinar' : $chosen[0]) . ' - ' . $name;
+        $title = '[TESTE EXT ' . $label . '] ' . ($isMulti ? 'Multidisciplinar' : $chosen[0]) . ($alternate ? ($useNew ? ' (grupo novo)' : ' (grupo existente)') : '') . ' - ' . $name;
         $main = $specs[$chosen[0]];
         $value = $isMulti ? array_sum(array_map(static fn($s) => $specs[$s][1], $chosen)) : $main[1];
         $dId = $insertRow('demands', [
@@ -794,5 +900,5 @@ function cap_auto_seed_cards(int $single, int $multi, bool $onlyExisting = false
         $firstTitle = $firstTitle ?: $title;
         $lastTitle = $title;
     }
-    return ['created' => $created, 'first' => $firstTitle, 'last' => $lastTitle, 'subs' => $subsTotal, 'groups' => count($targets), 'error' => ''];
+    return ['created' => $created, 'first' => $firstTitle, 'last' => $lastTitle, 'subs' => $subsTotal, 'groups' => count($targets), 'new_groups' => $newUsed, 'error' => ''];
 }

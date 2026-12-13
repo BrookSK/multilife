@@ -30,6 +30,8 @@ $extSeedLeft = (int)(function () {
 })();
 $defaultFilter = $extSeedLeft > 0 ? CAP_AUTO_SEED_PREFIX : '[TESTE';
 $seedGroups = cap_auto_seed_group_targets();
+$seedNewGroups = cap_auto_seed_new_group_targets();
+$seedTestMode = (string)admin_setting_get('feature.captacao_test_mode', '0') === '1';
 $preview = $showForm ? cap_auto_candidates((string)($_GET['filtro'] ?? $defaultFilter), true, CAP_AUTO_MAX_ITEMS) : [];
 
 $fmt = static fn(int $ts): string => $ts > 0 ? (date('d/m') === date('d/m', $ts) ? date('H:i:s', $ts) : date('d/m H:i', $ts)) : '—';
@@ -89,11 +91,20 @@ echo '<form method="post" action="/admin_captacao_automatica_post.php" onsubmit=
     . '<input type="hidden" name="action" value="reset"><button class="btn" type="submit">🧹 Zerar o histórico das automações</button></form>';
 echo '<form method="post" action="/admin_captacao_automatica_post.php" class="caRow" style="align-items:flex-end" onsubmit="return confirm(\'Criar os cards de teste agora?\')">'
     . '<input type="hidden" name="action" value="seed">'
-    . '<label style="max-width:170px">Cards com 1 especialidade<input type="number" name="single" min="0" max="200" value="20"></label>'
-    . '<label style="max-width:170px">Multidisciplinares<input type="number" name="multi" min="0" max="200" value="20"></label>'
+    . '<label style="max-width:170px">Cards com 1 especialidade<input type="number" name="single" min="0" max="' . CAP_AUTO_MAX_ITEMS . '" value="20"></label>'
+    . '<label style="max-width:170px">Multidisciplinares<input type="number" name="multi" min="0" max="' . CAP_AUTO_MAX_ITEMS . '" value="20"></label>'
     . '<button class="btn btnPrimary" type="submit">➕ Criar cards de teste</button>'
-    . '<label class="caCheck caSeedOnly"><input type="checkbox" name="only_existing" value="1"' . ($seedGroups ? ' checked' : ' disabled') . '> Só nos grupos que já existem (não cria grupo novo)</label></form>';
+    . '<label class="caCheck caSeedOnly"><input type="radio" name="seed_mode" value="existing"' . ($seedGroups ? ' checked' : ' disabled') . '> Só nos grupos que já existem (não cria grupo novo)</label>'
+    . '<label class="caCheck caSeedOnly"><input type="radio" name="seed_mode" value="alternate"' . ($seedGroups && $seedNewGroups ? '' : ' disabled') . '> Alternar: grupo que já existe, grupo novo, grupo que já existe… ('
+    . count($seedNewGroups) . ' local(is) sem grupo com profissional' . ($seedTestMode ? ' de teste' : '') . ')</label>'
+    . '<label class="caCheck caSeedOnly"><input type="radio" name="seed_mode" value="random"' . ($seedGroups ? '' : ' checked') . '> Espalhar pelo Rio (4 zonas, sem escolher grupo)</label></form>';
 echo '</div>';
+if ($seedNewGroups) {
+    $nNames = array_map(static fn($t) => $t['specialty'] . ' - ' . $t['city'] . '/' . $t['state'] . ($t['zone'] ? ' - ' . $t['zone'] : ''), $seedNewGroups);
+    echo '<div class="caSmall" style="margin-top:8px">Alternar: os cards ímpares vão para os grupos que já existem e os pares para um local sem grupo (a extensão cria o grupo). '
+        . 'Cada local sem grupo vira 1 grupo novo; quando eles acabam, o resto vai para os grupos que já existem. O teto diário de grupos da extensão, se ligado, continua valendo. '
+        . 'Locais sem grupo: ' . h(implode(' · ', array_slice($nNames, 0, 15))) . (count($nNames) > 15 ? ' · …' : '') . '.</div>';
+}
 if ($seedGroups) {
     $gNames = array_map(static fn($g) => $g['name'], $seedGroups);
     echo '<div class="caSmall" style="margin-top:8px">Marcado: os cards usam só a especialidade e o local de ' . count($seedGroups) . ' grupo(s) que já existem, '
