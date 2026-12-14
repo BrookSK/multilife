@@ -599,6 +599,72 @@ function cap_auto_reset_history(): int
 /** Prefixo dos cards criados pela tela ("[TESTE EXT 001] ..."). */
 const CAP_AUTO_SEED_PREFIX = '[TESTE EXT';
 
+/** Cards de teste ("[TESTE ..." no título) ainda aguardando captação: [cards, especialidades pendentes]. */
+function cap_auto_seed_pending_count(): array
+{
+    $cards = (int)db()->query("SELECT COUNT(*) FROM demands WHERE title LIKE '[TESTE%' AND status = 'aguardando_captacao'")->fetchColumn();
+    $subs = 0;
+    try {
+        $subs = (int)db()->query("SELECT COUNT(*) FROM demand_sub_requests s INNER JOIN demands d ON d.id = s.demand_id
+            WHERE d.title LIKE '[TESTE%' AND d.status = 'aguardando_captacao' AND s.status = 'pendente'")->fetchColumn();
+    } catch (Throwable $e) {
+    }
+    return [$cards, $subs];
+}
+
+/**
+ * Cancela os cards de teste ("[TESTE ..." no título) que ainda estão "Aguardando Captação":
+ * o card vira "cancelado" e as especialidades pendentes dele também. Multidisciplinar com
+ * alguma especialidade já em captação/concluída fica, e só as pendentes são canceladas.
+ * Card em captação (grupo já criado) não muda. As captações desses cards que ainda estão na
+ * fila de uma automação viram "pulado". Nada é apagado.
+ * @return array{cards:int, subs:int, items:int}
+ */
+function cap_auto_seed_cancel_pending(?int $userId): array
+{
+    $hasSubs = (bool)db()->query("SHOW TABLES LIKE 'demand_sub_requests'")->fetch();
+    $ids = array_map('intval', db()->query("SELECT id FROM demands WHERE title LIKE '[TESTE%' AND status = 'aguardando_captacao' ORDER BY id")
+        ->fetchAll(PDO::FETCH_COLUMN));
+    $cards = 0;
+    $subs = 0;
+    $items = 0;
+    if (!$ids) {
+        return ['cards' => 0, 'subs' => 0, 'items' => 0];
+    }
+    $busySt = $hasSubs ? db()->prepare("SELECT COUNT(*) FROM demand_sub_requests WHERE demand_id = ? AND status IN ('em_captacao','concluido')") : null;
+    $subSt = $hasSubs ? db()->prepare("UPDATE demand_sub_requests SET status = 'cancelado' WHERE demand_id = ? AND status = 'pendente'") : null;
+    $dSt = db()->prepare("UPDATE demands SET status = 'cancelado' WHERE id = ? AND status = 'aguardando_captacao'");
+    $log = db()->prepare("INSERT INTO demand_status_logs (demand_id, old_status, new_status, user_id, note) VALUES (?, 'aguardando_captacao', 'cancelado', ?, 'card de teste cancelado pela Captação automática (limpar pendentes)')");
+    cap_auto_ensure_schema();
+    $itSt = db()->prepare("UPDATE cap_auto_items SET status = 'pulado', reason = 'Card de teste cancelado (limpar pendentes).' WHERE demand_id = ? AND status = 'pendente'");
+    db()->beginTransaction();
+    try {
+        foreach ($ids as $id) {
+            if ($hasSubs) {
+                $subSt->execute([$id]);
+                $subs += $subSt->rowCount();
+                $busySt->execute([$id]);
+                if ((int)$busySt->fetchColumn() > 0) {
+                    // Já tem especialidade em captação: o card fica, só as pendentes saem.
+                    continue;
+                }
+            }
+            $dSt->execute([$id]);
+            if ($dSt->rowCount() > 0) {
+                $cards++;
+                try { $log->execute([$id, $userId]); } catch (Throwable $e) {}
+            }
+            $itSt->execute([$id]);
+            $items += $itSt->rowCount();
+        }
+        db()->commit();
+    } catch (Throwable $e) {
+        db()->rollBack();
+        throw $e;
+    }
+    return ['cards' => $cards, 'subs' => $subs, 'items' => $items];
+}
+
 /** Próximo número livre de "[TESTE EXT n]". */
 function cap_auto_seed_next_number(): int
 {

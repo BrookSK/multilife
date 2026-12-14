@@ -25,6 +25,15 @@ try {
         audit_log('delete', 'cap_auto_campaigns', 'todas', null, ['automacoes' => $n]);
         $back('success', 'Histórico zerado: ' . $n . ' automação(ões) apagada(s) e as captações delas que estavam na fila foram canceladas. Os cards e grupos continuam.', '?novo=1');
     }
+    if ($action === 'limpar_pendentes') {
+        @set_time_limit(120);
+        $r = cap_auto_seed_cancel_pending(auth_user_id() !== null ? (int)auth_user_id() : null);
+        audit_log('update', 'demands', 'cards de teste pendentes', null, ['cancelados' => $r['cards'], 'especialidades' => $r['subs'], 'fila_pulada' => $r['items']]);
+        $back('success', $r['cards'] === 0 && $r['subs'] === 0
+            ? 'Nenhum card de teste aguardando captação.'
+            : $r['cards'] . ' card(s) de teste cancelado(s)' . ($r['subs'] > 0 ? ', ' . $r['subs'] . ' especialidade(s) pendente(s) de multidisciplinar' : '')
+                . ($r['items'] > 0 ? '; ' . $r['items'] . ' captação(ões) na fila de automação foram puladas' : '') . '. Cards em captação e os grupos não mudam.', '?novo=1');
+    }
     if ($action === 'seed') {
         @set_time_limit(120);
         $mode = (string)($_POST['seed_mode'] ?? (!empty($_POST['only_existing']) ? 'existing' : 'random'));

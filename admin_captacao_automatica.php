@@ -31,6 +31,7 @@ $extSeedLeft = (int)(function () {
 $defaultFilter = $extSeedLeft > 0 ? CAP_AUTO_SEED_PREFIX : '[TESTE';
 $seedGroups = cap_auto_seed_group_targets();
 $seedNewGroups = cap_auto_seed_new_group_targets();
+$seedPending = cap_auto_seed_pending_count();
 $seedTestMode = (string)admin_setting_get('feature.captacao_test_mode', '0') === '1';
 $preview = $showForm ? cap_auto_candidates((string)($_GET['filtro'] ?? $defaultFilter), true, CAP_AUTO_MAX_ITEMS) : [];
 
@@ -89,6 +90,9 @@ echo '<div class="caMuted" style="margin-bottom:12px">Zerar o histórico apaga s
 echo '<div class="caRow caForms" style="align-items:flex-end">';
 echo '<form method="post" action="/admin_captacao_automatica_post.php" onsubmit="return confirm(\'Zerar o histórico? Todas as automações e o acompanhamento delas serão apagados (as que estão rodando param). Os cards e grupos ficam.\')">'
     . '<input type="hidden" name="action" value="reset"><button class="btn" type="submit">🧹 Zerar o histórico das automações</button></form>';
+echo '<form method="post" action="/admin_captacao_automatica_post.php" onsubmit="return confirm(\'Cancelar os ' . $seedPending[0] . ' card(s) de teste que ainda estão Aguardando Captação? Cards em captação e grupos não mudam.\')">'
+    . '<input type="hidden" name="action" value="limpar_pendentes"><button class="btn" type="submit"' . ($seedPending[0] + $seedPending[1] > 0 ? '' : ' disabled') . '>🗑 Limpar cards de teste pendentes ('
+    . $seedPending[0] . ')</button></form>';
 echo '<form method="post" action="/admin_captacao_automatica_post.php" class="caRow" style="align-items:flex-end" onsubmit="return confirm(\'Criar os cards de teste agora?\')">'
     . '<input type="hidden" name="action" value="seed">'
     . '<label style="max-width:170px">Cards com 1 especialidade<input type="number" name="single" min="0" max="' . CAP_AUTO_MAX_ITEMS . '" value="20"></label>'
