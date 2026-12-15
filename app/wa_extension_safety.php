@@ -32,7 +32,6 @@ const WA_EXT_LIMIT_DEFAULTS = [
     'gap_max_sec' => 600,      // pausa máxima (sorteada entre as duas)
     'task_gap_min_sec' => 30,  // pausa sorteada entre o resultado de uma tarefa e a entrega da próxima (mesmo número)
     'task_gap_max_sec' => 120, // (nunca fixa: sorteada de novo a cada tarefa)
-    'reconnect_rest_min' => 10, // descanso (minutos) depois que o WhatsApp Web do número reconecta
     'groups_hour' => 8,        // grupos criados por hora
     'groups_day' => 15,        // grupos criados por dia (24 h)
     'adds_day' => 120,         // pessoas colocadas nos grupos por dia
@@ -68,13 +67,6 @@ const WA_EXT_TASK_GAP_FLOOR = 30;
 /** Adiamento sem retry_after: espera isto (nunca em loop curto). */
 const WA_EXT_POSTPONE_DEFAULT_SECONDS = 600;
 
-/**
- * Quanto tempo sem WhatsApp pronto conta como reconexão: sem nenhum contato da extensão
- * (folga para aba em segundo plano, que fala 1x por minuto) ou com ela dizendo "não pronto".
- */
-const WA_EXT_RECONNECT_SILENCE_SECONDS = 90;
-const WA_EXT_RECONNECT_NOT_READY_SECONDS = 30;
-
 function wa_ext_limit(string $key): int
 {
     $def = WA_EXT_LIMIT_DEFAULTS[$key] ?? 0;
@@ -96,7 +88,7 @@ function wa_ext_limits(): array
 function wa_ext_limits_save(array $in): void
 {
     $ranges = [
-        'gap_min_sec' => [60, 3600], 'gap_max_sec' => [60, 7200], 'task_gap_min_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'task_gap_max_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'reconnect_rest_min' => [0, 120], 'groups_hour' => [1, 30], 'groups_day' => [1, 60],
+        'gap_min_sec' => [60, 3600], 'gap_max_sec' => [60, 7200], 'task_gap_min_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'task_gap_max_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'groups_hour' => [1, 30], 'groups_day' => [1, 60],
         'adds_day' => [1, 600], 'people_per_task' => [1, 10], 'invites_day' => [0, 100], 'invite_person_days' => [1, 60],
         'action_min_ms' => [1000, 60000], 'action_max_ms' => [1000, 120000], 'hour_start' => [0, 23], 'hour_end' => [1, 24],
         'warmup_skip' => [0, 1], 'groups_day_skip' => [0, 1], 'adds_day_skip' => [0, 1], 'suspend_hours' => [1, 168],
@@ -154,9 +146,6 @@ function wa_ext_safety_ensure_schema(): void
     wa_ext_add_column('wa_extension_devices', 'task_gap_until', 'DATETIME NULL');
     wa_ext_add_column('wa_extension_devices', 'ext_next_task_at', 'DATETIME NULL');
     wa_ext_add_column('wa_extension_devices', 'recent_gaps', 'VARCHAR(100) NULL');
-    // Reconexão: último contato com o WhatsApp pronto e até quando o número descansa.
-    wa_ext_add_column('wa_extension_devices', 'last_ready_at', 'DATETIME NULL');
-    wa_ext_add_column('wa_extension_devices', 'rest_until', 'DATETIME NULL');
     wa_ext_add_column('wa_extension_tasks', 'result_attempt', 'INT NULL');
     wa_ext_add_column('wa_extension_tasks', 'postponed_reason', 'VARCHAR(255) NULL');
     wa_ext_add_column('wa_extension_tasks', 'postponed_count', 'INT NOT NULL DEFAULT 0');
@@ -192,152 +181,6 @@ function wa_ext_safety_ensure_schema(): void
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         PRIMARY KEY (group_id, phone)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-    // Equipe em cada grupo: quem a extensão confirmou como admin (pode enviar nele).
-    db()->exec("CREATE TABLE IF NOT EXISTS wa_extension_group_admins (
-        group_id BIGINT UNSIGNED NOT NULL,
-        phone VARCHAR(20) NOT NULL,
-        status VARCHAR(10) NOT NULL COMMENT 'admin | fora',
-        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        PRIMARY KEY (group_id, phone)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-    // Última vez que se tentou adicionar/convidar quem ficou de fora (não insiste a cada captação).
-    wa_ext_add_column('wa_extension_group_admins', 'tried_at', 'DATETIME NULL');
-}
-
-// ---------------------------------------------------------------------------
-// Equipe nos grupos: o mesmo grupo serve para todos os números que captam
-// ---------------------------------------------------------------------------
-
-/** Números das extensões em uso (30 dias): entram como admin em todo grupo de captação. */
-function wa_ext_team_numbers(): array
-{
-    $out = [];
-    foreach (wa_ext_devices() as $d) {
-        if ($d['last_claim_at'] !== null && (int)$d['idle_s'] <= 30 * 86400 && ($n = wa_ext_phone_treated((string)$d['phone'])) !== '') {
-            $out[wa_ext_key($n)] = $n;
-        }
-    }
-    return array_values($out);
-}
-
-/** Situação da equipe no grupo: [chave do número => 'admin' | 'fora']. */
-function wa_ext_group_admins(int $groupId): array
-{
-    if ($groupId <= 0) {
-        return [];
-    }
-    $st = db()->prepare('SELECT phone, status FROM wa_extension_group_admins WHERE group_id = ?');
-    $st->execute([$groupId]);
-    $out = [];
-    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
-        $out[wa_ext_key((string)$r['phone'])] = (string)$r['status'];
-    }
-    return $out;
-}
-
-/** Quem da equipe ficou de fora e já teve uma tentativa de entrada há menos de N dias (invite_person_days). */
-function wa_ext_admins_tried_recently(int $groupId): array
-{
-    $st = db()->prepare('SELECT phone FROM wa_extension_group_admins WHERE group_id = ? AND tried_at > DATE_SUB(NOW(), INTERVAL ' . max(1, wa_ext_limit('invite_person_days')) . ' DAY)');
-    $st->execute([$groupId]);
-    $out = [];
-    foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $p) {
-        $out[wa_ext_key((string)$p)] = true;
-    }
-    return $out;
-}
-
-/** Este número pode enviar neste grupo? (criou, é admin confirmado, ou o grupo ainda é só uma reserva sem dono) */
-function wa_ext_can_send_in(array $group, string $phone): bool
-{
-    $k = wa_ext_key($phone);
-    $owner = (string)($group['owner_phone'] ?? '');
-    if ($owner !== '' && wa_ext_key($owner) === $k) {
-        return true;
-    }
-    if ((string)($group['evolution_group_jid'] ?? '') === '') {
-        return $owner === '';
-    }
-    return (wa_ext_group_admins((int)$group['id'])[$k] ?? '') === 'admin';
-}
-
-/** A extensão deste número pode trabalhar agora? (online, sem suspensão nem pausa dela) */
-function wa_ext_available(string $phone): bool
-{
-    $s = $phone !== '' ? wa_ext_device_state($phone) : ['online' => false];
-    if (!$s['online']) {
-        return false;
-    }
-    $d = wa_ext_device_row((string)$s['phone']);
-    return $d !== null && $d['suspended_at'] === null && (int)$d['ext_paused'] !== 1;
-}
-
-/**
- * Quem ficou como admin, pelo resultado da extensão:
- * admins = {promoted, already, not_in_group} (as duas primeiras são quantidades).
- * @return array<string,string> telefone => 'admin' | 'fora'; vazio para quem não dá para afirmar
- */
-function wa_ext_admins_from_result(array $sent, $res): array
-{
-    if (!is_array($res)) {
-        return [];
-    }
-    $out = [];
-    $miss = [];
-    foreach ((array)($res['not_in_group'] ?? []) as $p) {
-        $miss[wa_ext_key(is_array($p) ? (string)($p['phone'] ?? '') : (string)$p)] = true;
-    }
-    $n = static fn($v): int => is_array($v) ? count($v) : (int)$v;
-    $confirmed = $n($res['promoted'] ?? 0) + $n($res['already'] ?? 0);
-    $rest = [];
-    foreach ($sent as $p) {
-        $p = (string)$p;
-        if (isset($miss[wa_ext_key($p)])) {
-            $out[$p] = 'fora';
-        } else {
-            $rest[] = $p;
-        }
-    }
-    // Só confirma quando a conta fecha: com uma promoção que falhou não dá para saber de quem.
-    if ($rest && $confirmed >= count($rest)) {
-        foreach ($rest as $p) {
-            $out[$p] = 'admin';
-        }
-    }
-    return $out;
-}
-
-/** Grava, depois do resultado, quem é admin do grupo. */
-function wa_ext_record_admins(array $task, array $data, string $sender): void
-{
-    $groupId = (int)($task['group_id'] ?? 0);
-    if ($groupId <= 0) {
-        return;
-    }
-    $code = (string)($data['error_code'] ?? '');
-    $tried = [];
-    if ($sender !== '' && in_array($code, ['not_admin', 'group_not_found'], true)) {
-        // Saiu do grupo ou perdeu o admin: a próxima captação volta a passar pelo dono.
-        $set = [wa_ext_phone_treated($sender) => 'fora'];
-    } else {
-        $payload = json_decode((string)($task['payload'] ?? ''), true) ?: [];
-        $set = wa_ext_admins_from_result((array)($payload['admins'] ?? []), $data['admins'] ?? null);
-        if (!empty($data['ok']) && $sender !== '') {
-            $set[wa_ext_phone_treated($sender)] = 'admin'; // enviou no grupo fechado
-        }
-        // Da equipe e também na lista de pessoas = esta tarefa tentou adicionar ou convidar.
-        foreach ((array)($payload['professionals'] ?? []) as $x) {
-            $tried[wa_ext_key(is_array($x) ? (string)($x['phone'] ?? '') : (string)$x)] = true;
-        }
-    }
-    // Quem era admin e saiu pode ser adicionado de novo já na próxima (tried_at zera; vem antes do status).
-    $st = db()->prepare("INSERT INTO wa_extension_group_admins (group_id, phone, status, tried_at) VALUES (?, ?, ?, IF(? = 1, NOW(), NULL))
-        ON DUPLICATE KEY UPDATE tried_at = IF(status = 'admin' AND VALUES(status) = 'fora', NULL, COALESCE(VALUES(tried_at), tried_at)), status = VALUES(status)");
-    foreach ($set as $p => $status) {
-        if ((string)$p !== '') {
-            $st->execute([$groupId, (string)$p, $status, isset($tried[wa_ext_key((string)$p)]) ? 1 : 0]);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +249,6 @@ function wa_ext_device_row(string $phone): ?array
             TIMESTAMPDIFF(SECOND, NOW(), d.ext_next_create_at) AS ext_create_s,
             TIMESTAMPDIFF(SECOND, d.last_result_at, NOW()) AS since_result_s,
             TIMESTAMPDIFF(SECOND, NOW(), d.task_gap_until) AS task_gap_s,
-            TIMESTAMPDIFF(SECOND, NOW(), d.rest_until) AS rest_s,
             TIMESTAMPDIFF(SECOND, NOW(), d.ext_next_task_at) AS ext_task_s
         FROM wa_extension_devices d WHERE d.phone = ?");
     $st->execute([$phone]);
@@ -517,8 +359,7 @@ function wa_ext_off_hours_seconds(): int
 
 /**
  * Segundos até a próxima entrega deste número: o maior entre a pausa sorteada pelo sistema
- * (task_gap_until), o next_task_at da extensão, o piso de 30 s desde o último resultado e o
- * descanso depois de reconectar (rest_until).
+ * (task_gap_until), o next_task_at da extensão e o piso de 30 s desde o último resultado.
  */
 function wa_ext_task_pause(?array $dev): int
 {
@@ -526,7 +367,7 @@ function wa_ext_task_pause(?array $dev): int
         return 0;
     }
     $floor = $dev['since_result_s'] !== null ? WA_EXT_TASK_GAP_FLOOR - (int)$dev['since_result_s'] : 0;
-    return max(0, (int)($dev['task_gap_s'] ?? 0), (int)($dev['ext_task_s'] ?? 0), (int)($dev['rest_s'] ?? 0), $floor);
+    return max(0, (int)($dev['task_gap_s'] ?? 0), (int)($dev['ext_task_s'] ?? 0), $floor);
 }
 
 /**
@@ -620,9 +461,6 @@ function wa_ext_gate(string $phone, string $kind = 'create', bool $ignoreHours =
     // sistema, o next_task_at da extensão e o piso de 30 s).
     $pause = wa_ext_task_pause($dev);
     $pauseMsg = 'Pausa entre tarefas do número ' . $phone . ': a próxima sai a partir de ' . wa_ext_when($pause) . ' (em ' . $pause . ' s).';
-    if ($pause > 0 && (int)($dev['rest_s'] ?? 0) >= $pause) {
-        $pauseMsg = 'O WhatsApp Web do número ' . $phone . ' acabou de conectar: descanso de segurança antes de captar. A próxima sai a partir de ' . wa_ext_when($pause) . ' (cerca de ' . (int)ceil($pause / 60) . ' min).';
-    }
     if ($kind !== 'create' && $pause > 0) {
         return $no('cooldown', $pause, $pauseMsg);
     }
@@ -836,16 +674,13 @@ function wa_ext_payload_for_claim(array $task, string $phone): array
     $groupId = (int)($task['group_id'] ?? 0);
     if ($groupId > 0 && is_array($payload['group'] ?? null)) {
         try {
-            $st = db()->prepare('SELECT name, evolution_group_jid, ext_group_ref, owner_phone FROM whatsapp_groups WHERE id = ?');
+            $st = db()->prepare('SELECT name, evolution_group_jid, ext_group_ref FROM whatsapp_groups WHERE id = ?');
             $st->execute([$groupId]);
             if ($g = $st->fetch(PDO::FETCH_ASSOC)) {
                 if ((string)($g['evolution_group_jid'] ?? '') !== '') {
                     $payload['group']['gid'] = (string)$g['evolution_group_jid'];
                 }
-                // O ref é um código interno da extensão que criou o grupo: para outro número vale o gid.
-                if ((string)($g['owner_phone'] ?? '') !== '' && wa_ext_key((string)$g['owner_phone']) !== wa_ext_key($phone)) {
-                    unset($payload['group']['ref']);
-                } elseif ((string)($g['ext_group_ref'] ?? '') !== '') {
+                if ((string)($g['ext_group_ref'] ?? '') !== '') {
                     $payload['group']['ref'] = (string)$g['ext_group_ref'];
                 }
                 if ((string)($g['name'] ?? '') !== '') {
@@ -859,33 +694,6 @@ function wa_ext_payload_for_claim(array $task, string $phone): array
         return $payload;
     }
     $b = wa_ext_build_professionals($task, $phone);
-    $payload['professionals'] = $b['list'];
-    // Equipe: os números que captam vão como admin, menos quem já está confirmado neste grupo.
-    // Quem ficou de fora vai também como pessoa a adicionar (ou convidar), na frente da lista,
-    // no máximo uma vez a cada N dias (invite_person_days).
-    $selfK = wa_ext_key($phone);
-    $admins = [];
-    foreach (array_merge((array)($payload['admins'] ?? []), wa_ext_team_numbers()) as $p) {
-        $n = wa_ext_phone_treated((string)$p);
-        if ($n !== '' && wa_ext_key($n) !== $selfK) {
-            $admins[wa_ext_key($n)] = $n;
-        }
-    }
-    $b['list'] = array_values(array_filter($b['list'], static fn($x) => wa_ext_key($x['phone']) !== $selfK && !isset($admins[wa_ext_key($x['phone'])])));
-    $inGroup = wa_ext_group_admins($groupId);
-    $payload['admins'] = array_values(array_filter($admins, static fn($k) => ($inGroup[$k] ?? '') !== 'admin', ARRAY_FILTER_USE_KEY));
-    $recent = in_array('fora', $inGroup, true) ? wa_ext_admins_tried_recently($groupId) : [];
-    $missing = array_values(array_filter($admins, static fn($k) => ($inGroup[$k] ?? '') === 'fora' && !isset($recent[$k]), ARRAY_FILTER_USE_KEY));
-    if ($missing) {
-        $ct = wa_ext_contacts($missing);
-        $extra = array_map(static function ($n) use ($ct) {
-            $wid = trim((string)($ct[$n]['wid'] ?? ''));
-            $last = (string)($ct[$n]['last_invite_at'] ?? '');
-            return ['phone' => $n, 'wid' => $wid !== '' ? $wid : $n . '@c.us', 'verified' => $wid !== '' || wa_ext_phone_is_br_mobile($n), 'verified_at' => null,
-                'invite' => $last === '' || strtotime($last) <= time() - wa_ext_limit('invite_person_days') * 86400];
-        }, $missing);
-        $b['list'] = array_slice(array_merge($extra, $b['list']), 0, max(1, wa_ext_limit('people_per_task')));
-    }
     $payload['professionals'] = $b['list'];
     $opt = is_array($payload['options'] ?? null) ? $payload['options'] : [];
     $people = max(1, wa_ext_limit('people_per_task'));

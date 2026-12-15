@@ -32,16 +32,6 @@ try {
         audit_log('update', 'admin_settings', 'wa_extension.limit', null, wa_ext_limits());
         $back('success', 'Limites salvos. Valem a partir da próxima captação entregue à extensão.');
     }
-    if ($action === 'default_phone') {
-        $ph = (string)($_POST['phone'] ?? '') !== '' ? wa_ext_device_phone_for((string)$_POST['phone']) : '';
-        if ($ph === '' && (string)($_POST['phone'] ?? '') !== '') {
-            $back('error', 'Esse número ainda não falou com o sistema.');
-        }
-        $old = wa_ext_default_phone();
-        wa_ext_setting_save('captacao.ext_default_phone', $ph);
-        audit_log('update', 'admin_settings', 'captacao.ext_default_phone', ['value' => $old], ['value' => $ph]);
-        $back('success', $ph !== '' ? 'Pronto: ' . $ph . ' é a extensão padrão.' : 'Pronto: não há mais extensão padrão.');
-    }
     if ($action === 'release') {
         $ph = wa_ext_phone((string)($_POST['phone'] ?? ''));
         if ($ph === '') {

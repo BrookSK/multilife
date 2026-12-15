@@ -29,16 +29,8 @@ $extSeedLeft = (int)(function () {
     return $st->fetchColumn();
 })();
 $defaultFilter = $extSeedLeft > 0 ? CAP_AUTO_SEED_PREFIX : '[TESTE';
-// Extensão (número) deste teste: a escolhida na tela, a deste computador ou a padrão.
-$extChoices = wa_ext_enabled() && wa_ext_ensure_schema() ? wa_ext_choices() : ['phone' => '', 'how' => '', 'devices' => []];
-$extPhone = wa_ext_device_phone_for((string)($_GET['numero'] ?? '')) ?: ($extChoices['phone'] ?: wa_ext_default_phone());
-if ($extPhone === '' && $extChoices['devices']) {
-    $extPhone = (string)$extChoices['devices'][0]['phone'];
-}
-$extQs = $extPhone !== '' ? '&numero=' . $extPhone : '';
-$extHidden = $extPhone !== '' ? '<input type="hidden" name="sender_phone" value="' . h($extPhone) . '">' : '';
-$seedGroups = cap_auto_seed_group_targets($extPhone);
-$seedNewGroups = cap_auto_seed_new_group_targets($extPhone);
+$seedGroups = cap_auto_seed_group_targets();
+$seedNewGroups = cap_auto_seed_new_group_targets();
 $seedPending = cap_auto_seed_pending_count();
 $seedTestMode = (string)admin_setting_get('feature.captacao_test_mode', '0') === '1';
 $preview = $showForm ? cap_auto_candidates((string)($_GET['filtro'] ?? $defaultFilter), true, CAP_AUTO_MAX_ITEMS) : [];
@@ -90,19 +82,6 @@ if (!$showForm) {
 }
 echo '</div></div></section>';
 
-// ---------- Extensão do WhatsApp deste teste ----------
-if ($showForm && $extChoices['devices']) {
-    echo '<section class="card col12"><form method="get" action="/admin_captacao_automatica.php"><input type="hidden" name="novo" value="1">'
-        . (isset($_GET['filtro']) ? '<input type="hidden" name="filtro" value="' . h((string)$_GET['filtro']) . '">' : '')
-        . '<label style="max-width:420px">WhatsApp (extensão) deste teste<select name="numero" onchange="this.form.submit()">';
-    foreach ($extChoices['devices'] as $x) {
-        echo '<option value="' . h($x['phone']) . '"' . ($x['phone'] === $extPhone ? ' selected' : '') . '>' . h($x['phone'])
-            . ' · ' . ($x['suspended'] ? 'suspenso' : ($x['online'] ? 'online' : 'offline')) . ($x['current'] ? ' · deste computador' : '') . ($x['default'] ? ' · padrão' : '') . '</option>';
-    }
-    echo '</select></label></form><div class="caMuted" style="margin-top:8px">Vale para os cards de teste e para a automação criados abaixo. Os números da equipe dividem os mesmos grupos: '
-        . 'cada captação coloca todos como administradores. Se este número ainda não for admin do grupo, o que criou envia da primeira vez e coloca este.</div></section>';
-}
-
 // ---------- Preparar um teste novo ----------
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:4px">Preparar um teste novo</div>';
 echo '<div class="caMuted" style="margin-bottom:12px">Zerar o histórico apaga só as automações e o acompanhamento desta tela. Os cards, grupos, reações e a Lista de Espera continuam. '
@@ -115,7 +94,7 @@ echo '<form method="post" action="/admin_captacao_automatica_post.php" onsubmit=
     . '<input type="hidden" name="action" value="limpar_pendentes"><button class="btn" type="submit"' . ($seedPending[0] + $seedPending[1] > 0 ? '' : ' disabled') . '>🗑 Limpar cards de teste pendentes ('
     . $seedPending[0] . ')</button></form>';
 echo '<form method="post" action="/admin_captacao_automatica_post.php" class="caRow" style="align-items:flex-end" onsubmit="return confirm(\'Criar os cards de teste agora?\')">'
-    . '<input type="hidden" name="action" value="seed">' . $extHidden
+    . '<input type="hidden" name="action" value="seed">'
     . '<label style="max-width:170px">Cards com 1 especialidade<input type="number" name="single" min="0" max="' . CAP_AUTO_MAX_ITEMS . '" value="20"></label>'
     . '<label style="max-width:170px">Multidisciplinares<input type="number" name="multi" min="0" max="' . CAP_AUTO_MAX_ITEMS . '" value="20"></label>'
     . '<button class="btn btnPrimary" type="submit">➕ Criar cards de teste</button>'
@@ -146,11 +125,11 @@ if ($showForm) {
     $multi = count(array_filter($preview, static fn($p) => $p['sub_request_id'] > 0));
     $cards = count(array_unique(array_column($preview, 'demand_id')));
     echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Nova automação</div>';
-    echo '<form method="post" action="/admin_captacao_automatica_post.php" style="display:grid;gap:14px"><input type="hidden" name="action" value="create">' . $extHidden;
+    echo '<form method="post" action="/admin_captacao_automatica_post.php" style="display:grid;gap:14px"><input type="hidden" name="action" value="create">';
     echo '<div class="caGrid">';
     echo '<label>Cards com este texto no título<input name="title_filter" value="' . h($filtro) . '" required>'
         . '<span class="helpText">Só cards "Aguardando Captação". Agora: ' . $cards . ' card(s), ' . count($preview) . ' captação(ões) (' . $multi . ' de multidisciplinares). '
-        . '<a href="?novo=1&filtro=' . h(rawurlencode($filtro) . $extQs) . '" onclick="this.href=\'?novo=1' . h($extQs) . '&filtro=\'+encodeURIComponent(this.closest(\'form\').title_filter.value)">Contar de novo</a></span></label>';
+        . '<a href="?novo=1&filtro=' . h(rawurlencode($filtro)) . '" onclick="this.href=\'?novo=1&filtro=\'+encodeURIComponent(this.closest(\'form\').title_filter.value)">Contar de novo</a></span></label>';
     echo '<label>Minutos entre uma captação e a próxima<input name="intervals" value="' . h(CAP_AUTO_DEFAULT_INTERVALS) . '" required>'
         . '<span class="helpText">Separados por vírgula, de 1 a 240. Ex.: 5, 10, 3, 2, 7.</span></label>';
     echo '<label>Usar os intervalos<select name="interval_mode"><option value="sequencia">Na ordem (5, 10, 3, 2, 7, 5, 10...)</option><option value="aleatorio">Sorteando um da lista a cada vez</option></select></label>';
@@ -166,7 +145,7 @@ if ($showForm) {
     echo '<div class="caMuted">Fora do horário: as captações desta automação saem a qualquer hora, sem esperar o horário de envio (' . (function_exists('wa_ext_limit') ? wa_ext_limit('hour_start') . 'h às ' . wa_ext_limit('hour_end') . 'h' : '8h às 20h')
         . ', Brasília). As pausas, os intervalos entre grupos, os tetos e a suspensão por restrição continuam valendo. '
         . 'A extensão tem o horário dela: para testar à noite, ajuste também na extensão (⚙ → Limites e ritmo → Horário).</div>';
-    echo '<div class="caMuted">A captação ' . ($extPhone !== '' ? 'sai pela extensão do número <strong>' . h($extPhone) . '</strong>' : 'usa o WhatsApp vinculado ao seu usuário (o mesmo do clique na tela)') . ' e segue as regras normais: grupo por especialidade + cidade + zona, criado na primeira vez e reaproveitado depois.</div>';
+    echo '<div class="caMuted">A captação usa o WhatsApp vinculado ao seu usuário (o mesmo do clique na tela) e segue as regras normais: grupo por especialidade + cidade + zona, criado na primeira vez e reaproveitado depois.</div>';
     echo '<div class="caRow"><button class="btn btnPrimary" type="submit"' . ($preview ? '' : ' disabled') . '>Criar automação</button>';
     if ($campaigns) {
         echo '<a class="btn" href="/admin_captacao_automatica.php">Cancelar</a>';
@@ -183,7 +162,6 @@ if ($camp && $report) {
     echo '<div style="min-width:0"><div style="font-weight:800;font-size:17px">' . h((string)$camp['name']) . ' <span class="caTag ' . $csCls . '">' . h($csTxt) . '</span></div>';
     echo '<div class="caMuted">Cards com "' . h((string)$camp['title_filter']) . '" · intervalos ' . h((string)$camp['intervals']) . ' min ('
         . ((string)$camp['interval_mode'] === 'aleatorio' ? 'sorteados' : 'na ordem') . ')'
-        . (!empty($camp['sender_phone']) ? ' · WhatsApp ' . h((string)$camp['sender_phone']) : '')
         . (!empty($camp['any_hour']) ? ' · <strong>roda fora do horário de envio (teste)</strong>' : ' · só no horário de envio');
     if ((string)$camp['status'] === 'rodando') {
         $left = (int)$camp['next_run_at'] - time();

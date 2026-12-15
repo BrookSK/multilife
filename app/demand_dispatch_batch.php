@@ -229,7 +229,7 @@ function demand_dispatch_ensure_run_columns(): void
     // última coluna e o status 'failed' já existem, não roda DDL.
     try {
         $col = db()->query("SHOW COLUMNS FROM demand_dispatch_runs LIKE 'status'")->fetch(PDO::FETCH_ASSOC);
-        $hasResult = (bool)db()->query("SHOW COLUMNS FROM demand_dispatch_runs LIKE 'sender_phone'")->fetch();
+        $hasResult = (bool)db()->query("SHOW COLUMNS FROM demand_dispatch_runs LIKE 'dispatch_scope'")->fetch();
         if ($col && $hasResult && strpos((string)$col['Type'], 'failed') !== false) {
             return;
         }
@@ -245,8 +245,6 @@ function demand_dispatch_ensure_run_columns(): void
         "ALTER TABLE demand_dispatch_runs ADD COLUMN result_message VARCHAR(500) NULL AFTER error_count",
         // 'city' (padrão) ou 'state' (ampliação confirmada pelo captador).
         "ALTER TABLE demand_dispatch_runs ADD COLUMN dispatch_scope VARCHAR(10) NOT NULL DEFAULT 'city'",
-        // Número da extensão do WhatsApp que vai captar (vazio = a padrão).
-        "ALTER TABLE demand_dispatch_runs ADD COLUMN sender_phone VARCHAR(20) NULL",
     ];
     foreach ($cols as $sql) {
         try { db()->exec($sql); } catch (Throwable $e) { /* coluna já existe */ }
@@ -281,26 +279,24 @@ function demand_dispatch_ensure_log_instance_column(): bool
 
 /**
  * Cria um "run" de disparo completo e enfileira o job que o executará no worker.
- * $senderPhone: número da extensão do WhatsApp que deve captar ('' = a padrão).
  *
  * @return int run_id criado
  */
-function demand_dispatch_enqueue_full(int $demandId, int $subRequestId, ?int $userId, string $scope = 'city', string $senderPhone = ''): int
+function demand_dispatch_enqueue_full(int $demandId, int $subRequestId, ?int $userId, string $scope = 'city'): int
 {
     demand_dispatch_ensure_run_columns();
 
     $ins = db()->prepare(
         "INSERT INTO demand_dispatch_runs
-            (demand_id, sub_request_id, group_jid, total_targets, status, phase, phase_message, created_by_user_id, dispatch_scope, sender_phone)
+            (demand_id, sub_request_id, group_jid, total_targets, status, phase, phase_message, created_by_user_id, dispatch_scope)
          VALUES
-            (:did, :srid, '', 0, 'queued', 'queued', 'Na fila para iniciar...', :uid, :scope, :sender)"
+            (:did, :srid, '', 0, 'queued', 'queued', 'Na fila para iniciar...', :uid, :scope)"
     );
     $ins->execute([
         'did' => $demandId,
         'srid' => $subRequestId > 0 ? $subRequestId : null,
         'uid' => $userId,
         'scope' => $scope === 'state' ? 'state' : 'city',
-        'sender' => $senderPhone !== '' ? $senderPhone : null,
     ]);
     $runId = (int)db()->lastInsertId();
 
@@ -315,68 +311,6 @@ function demand_dispatch_enqueue_full(int $demandId, int $subRequestId, ?int $us
     demand_dispatch_kick_worker($jobId);
 
     return $runId;
-}
-
-/**
- * Dá para cancelar esta captação agora? '' = sim; senão, o motivo.
- * Enquanto está na fila (do sistema ou da extensão) dá. Depois que a extensão começou, não
- * há como parar o WhatsApp dela: só libera se ela ficou 3 minutos sem dar notícia.
- */
-function demand_dispatch_cancel_block(array $run, ?array $task): string
-{
-    if (!in_array((string)$run['status'], ['queued', 'processing'], true)) {
-        return 'Esta captação já terminou.';
-    }
-    if (!$task) {
-        return (string)$run['status'] === 'queued' ? '' : 'A captação está sendo preparada. Tente de novo em alguns segundos.';
-    }
-    if ((string)$task['status'] === 'pendente') {
-        return '';
-    }
-    if (in_array((string)$task['status'], ['entregue', 'recebida', 'executando'], true)) {
-        $st = db()->prepare('SELECT TIMESTAMPDIFF(SECOND, updated_at, NOW()) FROM wa_extension_tasks WHERE id = ?');
-        $st->execute([(int)$task['id']]);
-        return (int)$st->fetchColumn() >= 180 ? '' : 'A extensão já está executando esta captação no WhatsApp: não dá mais para cancelar.';
-    }
-    return 'Esta captação já terminou.';
-}
-
-/** Tarefa da extensão desta captação (null = não é da extensão). */
-function demand_dispatch_ext_task(int $runId): ?array
-{
-    return function_exists('wa_ext_tables_exist') && wa_ext_tables_exist() ? wa_ext_task_by_run($runId) : null;
-}
-
-/**
- * Cancela UMA captação em andamento (botão do popup). O card continua "Aguardando Captação".
- * Cada UPDATE confere a situação de novo: se a extensão pegar a tarefa no mesmo instante,
- * nada é cancelado.
- * @return string '' se cancelou; senão, o motivo
- */
-function demand_dispatch_cancel_run(array $run, string $by): string
-{
-    $runId = (int)$run['id'];
-    $task = demand_dispatch_ext_task($runId);
-    $block = demand_dispatch_cancel_block($run, $task);
-    if ($block !== '') {
-        return $block;
-    }
-    $why = mb_strimwidth('Cancelada por ' . $by . '.', 0, 200, '…');
-    if ($task) {
-        $u = db()->prepare("UPDATE wa_extension_tasks SET status = 'expirada', error = ?, finished_at = NOW(), phase = NULL WHERE id = ? AND status = ?");
-        $u->execute([$why, (int)$task['id'], (string)$task['status']]);
-        if ($u->rowCount() !== 1) {
-            return 'A extensão acabou de pegar esta captação: não dá mais para cancelar.';
-        }
-        if ((int)($task['dispatch_log_id'] ?? 0) > 0) {
-            db()->prepare("UPDATE demand_dispatch_logs SET dispatch_status = 'error', error_message = ? WHERE id = ? AND dispatch_status = 'queued'")
-                ->execute([$why, (int)$task['dispatch_log_id']]);
-        }
-    }
-    $r = db()->prepare("UPDATE demand_dispatch_runs SET status = 'failed', phase = 'cancelled', phase_message = ?, result_message = ?
-        WHERE id = ? AND status IN (" . ($task ? "'queued','processing'" : "'queued'") . ')');
-    $r->execute([$why, $why . ' O card continua aguardando captação.', $runId]);
-    return $r->rowCount() === 1 ? '' : 'A captação acabou de começar ou já terminou.';
 }
 
 /**

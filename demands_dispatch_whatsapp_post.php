@@ -396,7 +396,7 @@ if ($DISPATCH_WORKER_MODE) {
     // Sem sessão HTTP: injeta o usuário do run para que auth_user_id() funcione
     // nas gravações de autoria (assumed_by, status logs, dispatch logs).
     demand_dispatch_ensure_run_columns();
-    $runRow = db()->prepare('SELECT demand_id, sub_request_id, created_by_user_id, dispatch_scope, phase, sender_phone FROM demand_dispatch_runs WHERE id = :id');
+    $runRow = db()->prepare('SELECT demand_id, sub_request_id, created_by_user_id, dispatch_scope, phase FROM demand_dispatch_runs WHERE id = :id');
     $runRow->execute(['id' => $DISPATCH_RUN_ID]);
     $runData = $runRow->fetch();
     if (!$runData) {
@@ -528,29 +528,8 @@ if (!$DISPATCH_WORKER_MODE) {
         }
     } catch (Throwable $e) { /* segue */ }
 
-    // Extensão do WhatsApp: capta pelo número DESTE computador. Sem como saber qual é (ou se
-    // ela está offline), a tela pergunta antes (ext_ok = o captador já confirmou).
-    $extPhone = '';
-    if (function_exists('wa_ext_enabled') && wa_ext_enabled()
-        && !(function_exists('wa_cloud_captacao_mode') && wa_cloud_captacao_mode() === 'direct'
-            && ((function_exists('wa_is_cloud') && wa_is_cloud()) || (function_exists('wa_groups_provider') && wa_groups_provider() === 'cloud')))
-        && wa_ext_ensure_schema()) {
-        $pc = wa_ext_for_this_pc();
-        $extPhone = $pc['phone'];
-        $extOnline = $extPhone !== '' && wa_ext_device_state($extPhone)['online'];
-        if (!$extOnline && empty($_POST['ext_ok']) && dispatch_wants_json()) {
-            $choices = wa_ext_choices();
-            // Uma extensão só: não há o que escolher (o popup avisa se ela estiver offline).
-            if (count($choices['devices']) > 1) {
-                header('Content-Type: application/json; charset=utf-8');
-                echo json_encode(['ok' => false, 'choose_extension' => true, 'reason' => $extPhone === '' ? 'unknown' : 'offline'] + $choices, JSON_UNESCAPED_UNICODE);
-                exit;
-            }
-        }
-    }
-
     try {
-        $newRunId = demand_dispatch_enqueue_full((int)$id, (int)$subRequestId, auth_user_id(), $dispatchScope, $extPhone);
+        $newRunId = demand_dispatch_enqueue_full((int)$id, (int)$subRequestId, auth_user_id(), $dispatchScope);
     } catch (Throwable $e) {
         dispatch_abort('Falha ao enfileirar a captação: ' . $e->getMessage());
     }
@@ -1463,7 +1442,6 @@ if ($extMode) {
         'team' => $extTeam,
         'message' => $msg,
         'captador_instance' => $captadorInstanceName,
-        'sender_phone' => (string)($runData['sender_phone'] ?? ''),
         'test_mode' => $captacaoTestMode,
     ]);
     if (empty($extRes['ok'])) {

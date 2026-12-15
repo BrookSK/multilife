@@ -39,11 +39,9 @@ try {
         $mode = (string)($_POST['seed_mode'] ?? (!empty($_POST['only_existing']) ? 'existing' : 'random'));
         $mode = in_array($mode, ['random', 'existing', 'alternate'], true) ? $mode : 'random';
         $onlyExisting = $mode === 'existing';
-        $seedPhone = wa_ext_device_phone_for((string)($_POST['sender_phone'] ?? ''));
-        $seedQs = $seedPhone !== '' ? '&numero=' . $seedPhone : '';
-        $r = cap_auto_seed_cards((int)($_POST['single'] ?? 0), (int)($_POST['multi'] ?? 0), $mode, $seedPhone);
+        $r = cap_auto_seed_cards((int)($_POST['single'] ?? 0), (int)($_POST['multi'] ?? 0), $mode);
         if ($r['error'] !== '') {
-            $back('error', $r['error'], '?novo=1' . $seedQs);
+            $back('error', $r['error'], '?novo=1');
         }
         if ($r['created'] === 0) {
             $back('error', 'Informe quantos cards criar.', '?novo=1');
@@ -54,7 +52,7 @@ try {
             . ($onlyExisting ? ' Todos nos ' . $r['groups'] . ' grupo(s) que já existem (nenhum grupo novo).' : '')
             . ($mode === 'alternate' ? ' Alternados: ' . $r['new_groups'] . ' card(s) em local sem grupo (cada um cria um grupo novo) e o resto nos '
                 . $r['groups'] . ' grupo(s) que já existem.' . ($r['new_groups'] * 2 < $r['created'] ? ' Os locais sem grupo acabaram antes: do card ' . ($r['new_groups'] * 2 + 1) . ' em diante é tudo em grupo existente.' : '') : '')
-            . ' Agora crie a automação abaixo com o filtro "' . CAP_AUTO_SEED_PREFIX . '".', '?novo=1&filtro=' . rawurlencode(CAP_AUTO_SEED_PREFIX) . $seedQs);
+            . ' Agora crie a automação abaixo com o filtro "' . CAP_AUTO_SEED_PREFIX . '".', '?novo=1&filtro=' . rawurlencode(CAP_AUTO_SEED_PREFIX));
     }
     if ($action === 'create') {
         $r = cap_auto_create($_POST, (int)(auth_user_id() ?? 0));

@@ -259,14 +259,6 @@ if ($st !== 'cancelado') {
 echo '</div>';
 echo '</div>';
 
-// Captação pela extensão: por qual WhatsApp sai neste computador.
-if (wa_ext_enabled()) {
-    $pcExt = wa_ext_for_this_pc();
-    echo '<div style="margin-top:10px;font-size:13px;color:hsl(var(--muted-foreground));display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-        . '<span>Neste computador a captação sai pelo WhatsApp: <strong id="mlExtPhone" data-phone="' . h($pcExt['phone']) . '">' . h($pcExt['phone'] !== '' ? $pcExt['phone'] : 'a escolher ao captar') . '</strong></span>'
-        . '<button class="btn" type="button" id="mlExtSwap" style="width:auto;font-size:12px;padding:4px 10px">Trocar</button></div>';
-}
-
 echo '<div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">';
 echo '<form method="post" action="/demands_set_status_post.php" style="display:flex;gap:10px;flex-wrap:wrap">';
 echo '<input type="hidden" name="id" value="' . (int)$d['id'] . '">';
@@ -752,7 +744,6 @@ if (count($subRequests) > 1) {
 // demands_dispatch_status.php. O usuário pode minimizar/fechar o popup e
 // continuar usando o sistema enquanto a captação roda em segundo plano.
 // ============================================================================
-wa_ext_picker_render();
 ?>
 <script>
 (function(){
@@ -801,10 +792,9 @@ wa_ext_picker_render();
     document.body.appendChild(wrap);
   }
 
-  function sendDispatch(form, expandState, extOk){
+  function sendDispatch(form, expandState){
     var fd = new FormData(form);
     if (expandState) fd.append('expand_scope', 'state');
-    if (extOk) fd.append('ext_ok', '1');
     fetch(form.action, {
       method: 'POST',
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -815,10 +805,7 @@ wa_ext_picker_render();
       if (data && data.ok && data.run_id) {
         if (window.mlDispatchTracker) window.mlDispatchTracker.start(data.run_id, cardTitle);
       } else if (data && data.no_professionals) {
-        showNoProfessionals(data, function(){ sendDispatch(form, true, extOk); });
-      } else if (data && data.choose_extension && window.mlWaExt) {
-        // Não dá para saber qual extensão é a deste computador (ou ela está offline): pergunta.
-        window.mlWaExt.open(data, data.reason, function(phone){ showPcPhone(phone); sendDispatch(form, expandState, true); });
+        showNoProfessionals(data, function(){ sendDispatch(form, true); });
       } else {
         showError(data && data.error);
       }
@@ -827,19 +814,6 @@ wa_ext_picker_render();
       // Fallback: se o fetch falhar (rede), envia o form normalmente.
       form.submit();
     });
-  }
-
-  // "Capta pelo WhatsApp (xx) ... · Trocar": a extensão deste computador.
-  function showPcPhone(phone){
-    var s = document.getElementById('mlExtPhone');
-    if (s) s.textContent = phone ? window.mlWaExt.fmt(phone) : 'a escolher ao captar';
-  }
-  var extSwap = document.getElementById('mlExtSwap');
-  if (extSwap && window.mlWaExt) {
-    extSwap.addEventListener('click', function(){
-      window.mlWaExt.load(function(data){ window.mlWaExt.open(data, '', showPcPhone); });
-    });
-    showPcPhone(document.getElementById('mlExtPhone').getAttribute('data-phone'));
   }
 
   document.querySelectorAll('form.dispatch-form').forEach(function(form){

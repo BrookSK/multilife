@@ -94,7 +94,6 @@ function dds_format(array $run): array
 {
     $run = dds_check_stale($run);
     $status = (string)$run['status'];
-    $open = in_array($status, ['queued', 'processing'], true);
     return [
         'run_id' => (int)$run['id'],
         'demand_id' => (int)$run['demand_id'],
@@ -108,8 +107,6 @@ function dds_format(array $run): array
         'result_message' => (string)($run['result_message'] ?? ''),
         'done' => in_array($status, ['completed', 'completed_with_errors', 'failed'], true),
         'success' => in_array($status, ['completed', 'completed_with_errors'], true),
-        // Botão "Cancelar captação" do popup.
-        'can_cancel' => $open && demand_dispatch_cancel_block($run, demand_dispatch_ext_task((int)$run['id'])) === '',
     ];
 }
 
