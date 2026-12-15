@@ -68,6 +68,10 @@ function cap_auto_ensure_schema(): void
         if (!db()->query("SHOW COLUMNS FROM cap_auto_campaigns LIKE 'any_hour'")->fetch()) {
             db()->exec('ALTER TABLE cap_auto_campaigns ADD COLUMN any_hour TINYINT(1) NOT NULL DEFAULT 0');
         }
+        // Extensão do WhatsApp (número) por onde a automação capta; vazio = a padrão.
+        if (!db()->query("SHOW COLUMNS FROM cap_auto_campaigns LIKE 'sender_phone'")->fetch()) {
+            db()->exec('ALTER TABLE cap_auto_campaigns ADD COLUMN sender_phone VARCHAR(20) NULL');
+        }
     } catch (Throwable $e) {
         error_log('[CAP_AUTO] tabelas: ' . $e->getMessage());
     }
@@ -181,12 +185,12 @@ function cap_auto_create(array $in, int $userId): array
     $start = !empty($in['start']);
     $now = time();
     $name = trim((string)($in['name'] ?? ''));
-    db()->prepare("INSERT INTO cap_auto_campaigns (name, status, intervals, interval_mode, title_filter, include_multi, user_id, next_run_at, created_at, started_at, any_hour)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    db()->prepare("INSERT INTO cap_auto_campaigns (name, status, intervals, interval_mode, title_filter, include_multi, user_id, next_run_at, created_at, started_at, any_hour, sender_phone)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         ->execute([$name !== '' ? mb_substr($name, 0, 120) : 'Captação automática ' . date('d/m H:i'), $start ? 'rodando' : 'pausada',
             implode(', ', $intervals), (string)($in['interval_mode'] ?? '') === 'aleatorio' ? 'aleatorio' : 'sequencia',
             mb_substr($filter, 0, 120), $includeMulti ? 1 : 0, $userId > 0 ? $userId : null, $start ? $now : 0, $now, $start ? $now : 0,
-            !empty($in['any_hour']) ? 1 : 0]);
+            !empty($in['any_hour']) ? 1 : 0, wa_ext_device_phone_for((string)($in['sender_phone'] ?? '')) ?: null]);
     $id = (int)db()->lastInsertId();
     $ins = db()->prepare('INSERT INTO cap_auto_items (campaign_id, position, demand_id, sub_request_id, specialty, title) VALUES (?, ?, ?, ?, ?, ?)');
     foreach ($items as $i => $it) {
@@ -326,7 +330,7 @@ function cap_auto_next_interval(array $c): array
  * O "clique" em Realizar Captação de um item: mesmas conferências da tela e enfileira.
  * @return array{status:string, reason:string, run_id:int}
  */
-function cap_auto_fire_item(array $item, int $userId): array
+function cap_auto_fire_item(array $item, int $userId, string $senderPhone = ''): array
 {
     $demandId = (int)$item['demand_id'];
     $subId = (int)$item['sub_request_id'];
@@ -383,7 +387,7 @@ function cap_auto_fire_item(array $item, int $userId): array
         return ['status' => 'iniciado', 'reason' => 'Já estava em andamento.', 'run_id' => $running];
     }
     try {
-        $runId = demand_dispatch_enqueue_full($demandId, $subId, $userId > 0 ? $userId : null, 'city');
+        $runId = demand_dispatch_enqueue_full($demandId, $subId, $userId > 0 ? $userId : null, 'city', $senderPhone);
     } catch (Throwable $e) {
         return ['status' => 'erro', 'reason' => mb_substr('Falha ao enfileirar: ' . $e->getMessage(), 0, 250), 'run_id' => 0];
     }
@@ -419,7 +423,7 @@ function cap_auto_run_next(array $c): string
                 ->execute([time(), $id]);
             return 'concluida';
         }
-        $r = cap_auto_fire_item($item, (int)($c['user_id'] ?? 0));
+        $r = cap_auto_fire_item($item, (int)($c['user_id'] ?? 0), (string)($c['sender_phone'] ?? ''));
         $upd->execute([$r['status'], $r['reason'] !== '' ? $r['reason'] : null, $r['run_id'] ?: null, time(), (int)$item['id']]);
         if ($r['status'] === 'iniciado') {
             [$min, $pos] = cap_auto_next_interval($c);
@@ -682,9 +686,10 @@ function cap_auto_seed_next_number(): int
 /**
  * Grupos da extensão que já existem no WhatsApp (ativos, com gid) e cujo número dono falou
  * com o sistema nos últimos 2 dias. Card nesses locais cai no grupo existente (não cria grupo).
+ * $ownerPhone: só os grupos deste número (a captação só usa os grupos do número que envia).
  * @return array<int, array{specialty:string, city:string, state:string, zone:?string, name:string, owner:string}>
  */
-function cap_auto_seed_group_targets(): array
+function cap_auto_seed_group_targets(string $ownerPhone = ''): array
 {
     if (!function_exists('wa_ext_tables_exist') || !wa_ext_tables_exist()) {
         return [];
@@ -702,6 +707,9 @@ function cap_auto_seed_group_targets(): array
     $out = [];
     $seen = [];
     foreach ($rows as $r) {
+        if ($ownerPhone !== '' && wa_ext_key((string)$r['owner_phone']) !== wa_ext_key($ownerPhone)) {
+            continue;
+        }
         $zone = trim((string)($r['zone'] ?? '')) !== '' ? (string)$r['zone'] : null;
         $k = mb_strtolower($r['specialty'] . '|' . $r['city'] . '|' . $r['state'] . '|' . (string)$zone);
         if (isset($seen[$k])) {
@@ -721,7 +729,7 @@ function cap_auto_seed_group_targets(): array
  * Locais: Rio de Janeiro + as cidades dos profissionais de teste, em cada zona da cidade.
  * @return array<int, array{specialty:string, city:string, state:string, zone:?string, phones:int}>
  */
-function cap_auto_seed_new_group_targets(): array
+function cap_auto_seed_new_group_targets(string $ownerPhone = ''): array
 {
     if (!function_exists('wa_ext_find_group') || !function_exists('dispatch_collect_professionals')) {
         return [];
@@ -764,7 +772,7 @@ function cap_auto_seed_new_group_targets(): array
         $zones = location_zone_options($city, $uf) ?: [null];
         foreach ($zones as $zone) {
             foreach ($specs as $spec) {
-                if (wa_ext_find_group($spec, $city, $uf, $zone) !== null) {
+                if (wa_ext_find_group($spec, $city, $uf, $zone, $ownerPhone) !== null) {
                     continue;
                 }
                 $n = count(dispatch_collect_professionals($spec, $city, $uf, $zone, $testMode)['phones']);
@@ -799,17 +807,17 @@ function cap_auto_seed_new_group_targets(): array
  *
  * @return array{created:int, first:string, last:string, subs:int, groups:int, new_groups:int, error:string}
  */
-function cap_auto_seed_cards(int $single, int $multi, string $mode = 'random'): array
+function cap_auto_seed_cards(int $single, int $multi, string $mode = 'random', string $ownerPhone = ''): array
 {
     $single = max(0, min(CAP_AUTO_MAX_ITEMS, $single));
     $multi = max(0, min(CAP_AUTO_MAX_ITEMS, $multi));
     $alternate = $mode === 'alternate';
     $onlyExisting = $mode === 'existing' || $alternate;
-    $targets = $onlyExisting ? cap_auto_seed_group_targets() : [];
-    $newTargets = $alternate ? cap_auto_seed_new_group_targets() : [];
+    $targets = $onlyExisting ? cap_auto_seed_group_targets($ownerPhone) : [];
+    $newTargets = $alternate ? cap_auto_seed_new_group_targets($ownerPhone) : [];
     if ($onlyExisting && !$targets) {
         return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => 0, 'new_groups' => 0,
-            'error' => 'Nenhum grupo já criado pela extensão de um número conectado (nos últimos 2 dias). Faça antes uma captação que crie os grupos, ou escolha "Espalhar pelo Rio".'];
+            'error' => 'Nenhum grupo já criado pela extensão ' . ($ownerPhone !== '' ? 'do número ' . $ownerPhone : 'de um número conectado') . ' (nos últimos 2 dias). Faça antes uma captação que crie os grupos, ou escolha "Espalhar pelo Rio".'];
     }
     if ($alternate && !$newTargets) {
         return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => count($targets), 'new_groups' => 0,

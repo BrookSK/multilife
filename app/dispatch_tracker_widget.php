@@ -53,6 +53,7 @@ function dispatch_tracker_render(): void
         '<div data-sub style="font-size:12px;font-weight:700;margin-bottom:6px">' + esc(title) + '</div>' +
         '<div style="height:8px;background:hsl(var(--muted));border-radius:999px;overflow:hidden;margin-bottom:8px"><div data-bar style="height:100%;width:10%;background:hsl(var(--primary));transition:width .4s ease"></div></div>' +
         '<div data-m style="font-size:12px;color:hsl(var(--muted-foreground));line-height:1.5">Na fila…</div>' +
+        '<button type="button" data-c class="btn" style="display:none;margin-top:10px;font-size:12px;padding:6px 12px;width:auto">Cancelar captação</button>' +
       '</div>';
     el.querySelector('[data-x]').addEventListener('click', function(){
       // Ocultar não cancela a captação; se ainda estiver rodando, volta na próxima página.
@@ -60,10 +61,23 @@ function dispatch_tracker_render(): void
       if (finished[id]) forget(id); else hidden[id] = true;
       refreshVisibility();
     });
+    el.querySelector('[data-c]').addEventListener('click', function(){ cancelRun(id, this); });
     box.appendChild(el);
     cards[id] = el;
     refreshVisibility();
     return el;
+  }
+  function cancelRun(id, btn){
+    if (!confirm('Cancelar esta captação? O card continua aguardando captação e pode ser captado de novo.')) return;
+    btn.disabled = true;
+    btn.textContent = 'Cancelando…';
+    var fd = new FormData();
+    fd.append('run_id', id);
+    fetch('/demands_dispatch_cancel_post.php', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' }, body: fd })
+      .then(function(r){ return r.json(); })
+      .then(function(j){ if (!j || !j.ok) alert((j && j.error) || 'Não foi possível cancelar.'); })
+      .catch(function(){ alert('Não foi possível cancelar. Confira a internet e tente de novo.'); })
+      .then(function(){ btn.disabled = false; btn.textContent = 'Cancelar captação'; poll(); });
   }
   function refreshVisibility(){ box.style.display = Object.keys(cards).length ? 'flex' : 'none'; }
 
@@ -75,6 +89,7 @@ function dispatch_tracker_render(): void
     var el = ensureCard(id, title);
     el.querySelector('[data-sub]').textContent = title;
     var bar = el.querySelector('[data-bar]'), msg = el.querySelector('[data-m]'), t = el.querySelector('[data-t]');
+    el.querySelector('[data-c]').style.display = !run.done && run.can_cancel ? 'inline-flex' : 'none';
     if (!run.done) {
       bar.style.width = (phasePercent[run.phase] || 15) + '%';
       msg.textContent = run.phase_message || 'Processando…';
@@ -84,12 +99,13 @@ function dispatch_tracker_render(): void
     if (finished[id]) return;
     finished[id] = true;
     bar.style.width = '100%';
-    bar.style.background = run.success ? 'hsl(142 72% 42%)' : 'hsl(0 84% 60%)';
-    t.textContent = run.success ? 'Captação enviada ✓' : 'Captação não concluída';
+    var cancelled = run.phase === 'cancelled';
+    bar.style.background = run.success ? 'hsl(142 72% 42%)' : (cancelled ? 'hsl(215 16% 60%)' : 'hsl(0 84% 60%)');
+    t.textContent = run.success ? 'Captação enviada ✓' : (cancelled ? 'Captação cancelada' : 'Captação não concluída');
     msg.textContent = run.result_message || (run.success ? 'Captação enviada com sucesso.' : 'O disparo não foi concluído.');
     forget(id);
-    // Sucesso some sozinho; falha fica até o usuário fechar (para ler o motivo).
-    if (run.success) {
+    // Sucesso e cancelamento somem sozinhos; falha fica até o usuário fechar (para ler o motivo).
+    if (run.success || cancelled) {
       setTimeout(function(){ if (cards[id]) { cards[id].remove(); delete cards[id]; refreshVisibility(); } }, 8000);
     }
     document.dispatchEvent(new CustomEvent('ml-dispatch-done', { detail: run }));

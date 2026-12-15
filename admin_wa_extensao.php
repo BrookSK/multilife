@@ -18,6 +18,8 @@ $token = wa_ext_token(true);
 $enabled = wa_ext_enabled();
 $baseUrl = wa_ext_base_url();
 $devices = wa_ext_devices();
+$defaultPhone = wa_ext_default_phone();
+$pcPhone = wa_ext_for_this_pc()['phone'];
 $tasks = db()->query("SELECT t.*, d.title AS card_title, wg.name AS group_name, wg.evolution_group_jid
     FROM wa_extension_tasks t
     LEFT JOIN demands d ON d.id = t.card_id
@@ -161,6 +163,8 @@ echo '</form></section>';
 
 // ---------- Números ----------
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Extensões que já falaram com o sistema</div>';
+echo '<div class="xMuted" style="margin-bottom:10px">Cada computador capta pelo número da extensão dele: o sistema reconhece pela conexão de internet e, se houver dúvida (dois computadores na mesma internet), pergunta uma vez e guarda no navegador. '
+    . 'A <strong>padrão</strong> vale quando a captação não tem um computador definido. Cada número usa só os grupos criados por ele.</div>';
 if (!$devices) {
     echo '<div class="xMuted">Nenhuma ainda. Depois de configurar a URL e o token na extensão, o número aparece aqui em poucos segundos.</div>';
 } else {
@@ -201,7 +205,12 @@ if (!$devices) {
             $untilTs = ($dev['ext_until'] ?? '') !== '' ? strtotime((string)$dev['ext_until']) : false;
             $safe .= '<div class="xSmall">A extensão informa: ' . h($extWhy) . ($untilTs ? ' até ' . h(wa_ext_when($untilTs - time())) : '') . '</div>';
         }
-        echo '<tr><td data-l="Número"><strong>' . h((string)$d['phone']) . '</strong></td>'
+        $isDef = (string)$d['phone'] === $defaultPhone;
+        $defForm = '<form method="post" action="/admin_wa_extensao_post.php" style="margin-top:6px"><input type="hidden" name="action" value="default_phone">'
+            . '<input type="hidden" name="phone" value="' . ($isDef ? '' : h((string)$d['phone'])) . '">'
+            . '<button class="btn" type="submit" style="width:auto;font-size:12px;padding:4px 10px">' . ($isDef ? 'Tirar do padrão' : 'Tornar padrão') . '</button></form>';
+        echo '<tr><td data-l="Número"><strong>' . h((string)$d['phone']) . '</strong>'
+            . ($isDef ? ' <span class="xTag xBlue">Padrão</span>' : '') . ((string)$d['phone'] === $pcPhone ? ' <span class="xTag xGray">Deste computador</span>' : '') . $defForm . '</td>'
             . '<td data-l="Situação">' . $tag . '</td>'
             . '<td data-l="Segurança">' . $safe . '</td>'
             . '<td data-l="Último contato">' . h((string)($d['last_claim_at'] ?? '—')) . ($d['idle_s'] !== null ? '<div class="xSmall">há ' . (int)$d['idle_s'] . ' s</div>' : '') . '</td>'
