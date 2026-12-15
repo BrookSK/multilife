@@ -470,12 +470,12 @@ function wa_ext_choices(): array
 
 /**
  * Grupo da extensão para especialidade + cidade + UF (+ zona); inclui o reservado (ainda sem gid).
- * $ownerPhone: só grupos deste número (um número não envia no grupo criado pelo outro);
- * grupo reservado que ainda não tem dono também serve. '' = de qualquer número.
+ * $forPhone: número que quer captar. Prefere o grupo em que ele já pode enviar (criou ou é
+ * admin confirmado); depois, o de outro número que esteja disponível (o dono envia e coloca
+ * este como admin). Grupo de número offline em que ele não é admin não serve. '' = qualquer um.
  */
-function wa_ext_find_group(string $specialty, string $city, string $state, ?string $zone, string $ownerPhone = ''): ?array
+function wa_ext_find_group(string $specialty, string $city, string $state, ?string $zone, string $forPhone = ''): ?array
 {
-    $ownerK = $ownerPhone !== '' ? wa_ext_key($ownerPhone) : '';
     $st = db()->prepare("SELECT * FROM whatsapp_groups
         WHERE via = 'extensao' AND UPPER(COALESCE(state, '')) = :st
           AND (status = 'active' OR (status = 'inactive' AND (evolution_group_jid IS NULL OR evolution_group_jid = '')))
@@ -490,12 +490,6 @@ function wa_ext_find_group(string $specialty, string $city, string $state, ?stri
     foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $g) {
         if (location_normalize((string)$g['city']) !== $cityN) {
             continue;
-        }
-        if ($ownerK !== '') {
-            $gOwner = (string)($g['owner_phone'] ?? '');
-            if ($gOwner !== '' ? wa_ext_key($gOwner) !== $ownerK : (string)($g['evolution_group_jid'] ?? '') !== '') {
-                continue;
-            }
         }
         if ($hasZones) {
             $gZone = location_normalize_zone((string)($g['zone'] ?? ''), $city, $state);
@@ -513,6 +507,13 @@ function wa_ext_find_group(string $specialty, string $city, string $state, ?stri
         }
         if ((string)$g['status'] === 'active') {
             $score += 1;
+        }
+        if ($forPhone !== '') {
+            if (wa_ext_can_send_in($g, $forPhone)) {
+                $score += 100;
+            } elseif (!wa_ext_available((string)($g['owner_phone'] ?? ''))) {
+                continue;
+            }
         }
         if ($score > $bestScore) {
             $bestScore = $score;
@@ -583,6 +584,17 @@ function wa_ext_apply_group(array $task, array $g, string $ownerPhone): ?int
         return null;
     }
     $owner = wa_ext_phone($ownerPhone) ?: (string)($row['owner_phone'] ?? '');
+    $oldGid = (string)($row['evolution_group_jid'] ?? '');
+    $recreated = $oldGid !== '' && $gid !== '' && $oldGid !== $gid;
+    if ($oldGid !== '' && !$recreated && (string)($row['owner_phone'] ?? '') !== '' && wa_ext_key($owner) !== wa_ext_key((string)$row['owner_phone'])) {
+        // Outro número da equipe enviou no grupo: o dono (e o código interno dele) não mudam.
+        $owner = '';
+        $ref = '';
+    }
+    if ($recreated) {
+        // Grupo novo no lugar do antigo: ninguém da equipe está confirmado nele ainda.
+        db()->prepare('DELETE FROM wa_extension_group_admins WHERE group_id = ?')->execute([(int)$row['id']]);
+    }
     $inst = $owner !== '' ? wa_ext_instance_for_phone($owner) : '';
     $set = ["status = 'active'", "via = 'extensao'"];
     $params = ['id' => (int)$row['id']];
@@ -961,12 +973,13 @@ function wa_ext_dispatch_from_worker(array $c): array
     } catch (Throwable $e) {}
 
     try {
-        // Extensão escolhida (computador de quem clicou / automação) ou a padrão: usa só os
-        // grupos DELA e cria um se ela ainda não tiver o deste local.
+        // Extensão escolhida (computador de quem clicou / automação) ou a padrão: envia no grupo
+        // do local se for admin dele. Se ainda não for, o dono (online) envia desta vez e coloca
+        // este número como admin; sem grupo que sirva, cria um.
         $chosen = wa_ext_device_phone_for((string)($c['sender_phone'] ?? '')) ?: wa_ext_default_phone();
         $group = wa_ext_find_group($specialty, $city, $state, $zone, $chosen);
         if ($chosen !== '') {
-            $sender = $chosen;
+            $sender = !$group || wa_ext_can_send_in($group, $chosen) ? $chosen : wa_ext_device_phone_for((string)$group['owner_phone']);
             if ($group && (string)($group['owner_phone'] ?? '') === '') {
                 // Reservado sem dono: passa a ser deste número (o outro não pega o mesmo).
                 db()->prepare("UPDATE whatsapp_groups SET owner_phone = ? WHERE id = ? AND COALESCE(owner_phone, '') = ''")
@@ -987,6 +1000,13 @@ function wa_ext_dispatch_from_worker(array $c): array
         $senderKey = $sender !== '' ? wa_ext_key($sender) : '';
         $teamKeys = [];
         $admins = [];
+        // Números que captam pela extensão: admins de todo grupo, também no modo de teste.
+        foreach (wa_ext_team_numbers() as $n) {
+            $teamKeys[wa_ext_key($n)] = true;
+            if (wa_ext_key($n) !== $senderKey) {
+                $admins[] = $n;
+            }
+        }
         foreach ((array)($c['team'] ?? []) as $p) {
             $n = wa_ext_phone_treated((string)$p);
             $k = $n !== '' ? wa_ext_key($n) : '';
@@ -1103,7 +1123,15 @@ function wa_ext_task_group_message(array $log, string $purpose, string $message)
     if ($gid !== '') {
         $group['gid'] = $gid;
     }
-    $sender = (string)($log['owner_phone'] ?? '') ?: (string)($log['sender_phone'] ?? '');
+    // Quem enviou a captação finaliza (se ainda puder enviar no grupo); senão, o dono.
+    $owner = (string)($log['owner_phone'] ?? '');
+    $sender = (string)($log['sender_phone'] ?? '');
+    if ($sender === '' || ($owner !== '' && !wa_ext_can_send_in(['id' => (int)($log['group_id'] ?? 0), 'owner_phone' => $owner, 'evolution_group_jid' => $gid], $sender))) {
+        $sender = $owner ?: $sender;
+    }
+    if ($gid !== '' && $owner !== '' && $sender !== '' && wa_ext_key($owner) !== wa_ext_key($sender)) {
+        unset($group['ref']);
+    }
     wa_ext_task_create([
         'task_id' => $taskId, 'type' => 'mensagem_grupo', 'purpose' => $purpose, 'card_id' => (int)$log['demand_id'],
         'dispatch_log_id' => (int)$log['id'], 'group_id' => (int)($log['group_id'] ?? 0), 'cap_code' => $cap, 'sender_phone' => $sender,
@@ -1359,6 +1387,11 @@ function wa_ext_handle_result(array $task, array $data, string $envPhone, string
     $groupData = is_array($data['group'] ?? null) ? $data['group'] : [];
     if ($groupData) {
         wa_ext_apply_group($task, $groupData, $sender);
+    }
+    try {
+        wa_ext_record_admins($task, $data, $sender);
+    } catch (Throwable $e) {
+        error_log('[WA_EXT] admins do grupo: ' . $e->getMessage());
     }
     if ((string)$task['type'] !== 'captacao') {
         wa_event_log($ok ? 'info' : 'error', 'captacao', $ok ? 'extensao_mensagem_grupo_enviada' : 'extensao_mensagem_grupo_falhou', [
@@ -1699,7 +1732,7 @@ function wa_ext_watch(string $phone, int $days): array
     $days = max(1, min(60, $days));
     $k = wa_ext_key($phone);
     $st = db()->prepare("SELECT dl.id, dl.demand_id, dl.capture_token, dl.external_message_id, dl.ext_msg_serialized, dl.sender_phone, dl.created_at,
-               wg.evolution_group_jid, wg.ext_group_ref, wg.name AS group_name,
+               wg.evolution_group_jid, wg.ext_group_ref, wg.owner_phone, wg.name AS group_name,
                (SELECT t.task_id FROM wa_extension_tasks t WHERE t.dispatch_log_id = dl.id AND t.type = 'captacao' ORDER BY t.id DESC LIMIT 1) AS task_id,
                (SELECT t2.finished_at FROM wa_extension_tasks t2 WHERE t2.dispatch_log_id = dl.id AND t2.type = 'captacao' ORDER BY t2.id DESC LIMIT 1) AS finished_at
         FROM demand_dispatch_logs dl
@@ -1715,7 +1748,8 @@ function wa_ext_watch(string $phone, int $days): array
         $out[] = [
             'msg_id' => (string)($r['ext_msg_serialized'] ?: $r['external_message_id']),
             'gid' => (string)$r['evolution_group_jid'],
-            'group_ref' => (string)$r['ext_group_ref'],
+            // O ref só existe na extensão que criou o grupo.
+            'group_ref' => $k === '' || wa_ext_key((string)($r['owner_phone'] ?? '')) === $k ? (string)$r['ext_group_ref'] : '',
             'group_name' => (string)$r['group_name'],
             'card_id' => (int)$r['demand_id'],
             'cap_code' => (string)$r['capture_token'],
@@ -1804,6 +1838,16 @@ function wa_ext_run_overlay(int $runId): ?array
             : wa_ext_waiting_message($phone, wa_ext_task_any_hour($t));
     } elseif ($status === 'entregue') {
         $msg = 'A extensão do WhatsApp (' . (string)($t['claimed_by_phone'] ?? '') . ') pegou a captação...';
+    }
+    if ($msg !== null) {
+        // Saiu pelo dono do grupo porque o número escolhido ainda não é admin dele.
+        $rq = db()->prepare('SELECT sender_phone FROM demand_dispatch_runs WHERE id = ?');
+        $rq->execute([$runId]);
+        $asked = (string)($rq->fetchColumn() ?: '');
+        $by = (string)($t['sender_phone'] ?? '');
+        if ($asked !== '' && $by !== '' && wa_ext_key($asked) !== wa_ext_key($by)) {
+            $msg .= ' Desta vez sai pelo ' . $by . ', que criou o grupo, e ele coloca o ' . $asked . ' como administrador.';
+        }
     }
     return ['open' => $open, 'status' => $status, 'message' => $msg];
 }

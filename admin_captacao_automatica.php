@@ -99,8 +99,8 @@ if ($showForm && $extChoices['devices']) {
         echo '<option value="' . h($x['phone']) . '"' . ($x['phone'] === $extPhone ? ' selected' : '') . '>' . h($x['phone'])
             . ' · ' . ($x['suspended'] ? 'suspenso' : ($x['online'] ? 'online' : 'offline')) . ($x['current'] ? ' · deste computador' : '') . ($x['default'] ? ' · padrão' : '') . '</option>';
     }
-    echo '</select></label></form><div class="caMuted" style="margin-top:8px">Vale para os cards de teste e para a automação criados abaixo. Cada número usa só os grupos dele: '
-        . 'num local em que ele ainda não tem grupo, a extensão cria um. Assim dois computadores captam ao mesmo tempo, cada um com o seu número.</div></section>';
+    echo '</select></label></form><div class="caMuted" style="margin-top:8px">Vale para os cards de teste e para a automação criados abaixo. Os números da equipe dividem os mesmos grupos: '
+        . 'cada captação coloca todos como administradores. Se este número ainda não for admin do grupo, o que criou envia da primeira vez e coloca este.</div></section>';
 }
 
 // ---------- Preparar um teste novo ----------

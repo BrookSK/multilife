@@ -686,18 +686,18 @@ function cap_auto_seed_next_number(): int
 /**
  * Grupos da extensão que já existem no WhatsApp (ativos, com gid) e cujo número dono falou
  * com o sistema nos últimos 2 dias. Card nesses locais cai no grupo existente (não cria grupo).
- * $ownerPhone: só os grupos deste número (a captação só usa os grupos do número que envia).
+ * $forPhone: só os grupos que a captação deste número usaria (criou, é admin ou o dono está online).
  * @return array<int, array{specialty:string, city:string, state:string, zone:?string, name:string, owner:string}>
  */
-function cap_auto_seed_group_targets(string $ownerPhone = ''): array
+function cap_auto_seed_group_targets(string $forPhone = ''): array
 {
     if (!function_exists('wa_ext_tables_exist') || !wa_ext_tables_exist()) {
         return [];
     }
     try {
-        $rows = db()->query("SELECT g.name, g.specialty, g.city, g.state, g.zone, g.owner_phone
+        $rows = db()->query("SELECT g.id, g.evolution_group_jid, g.name, g.specialty, g.city, g.state, g.zone, g.owner_phone
             FROM whatsapp_groups g
-            INNER JOIN wa_extension_devices d ON d.phone = g.owner_phone AND d.last_claim_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)
+            " . ($forPhone !== '' ? '' : 'INNER JOIN wa_extension_devices d ON d.phone = g.owner_phone AND d.last_claim_at >= DATE_SUB(NOW(), INTERVAL 2 DAY)') . "
             WHERE g.via = 'extensao' AND g.status = 'active' AND g.evolution_group_jid IS NOT NULL AND g.evolution_group_jid <> ''
               AND COALESCE(g.specialty, '') <> '' AND COALESCE(g.city, '') <> '' AND COALESCE(g.state, '') <> ''
             ORDER BY g.id ASC")->fetchAll(PDO::FETCH_ASSOC);
@@ -707,7 +707,7 @@ function cap_auto_seed_group_targets(string $ownerPhone = ''): array
     $out = [];
     $seen = [];
     foreach ($rows as $r) {
-        if ($ownerPhone !== '' && wa_ext_key((string)$r['owner_phone']) !== wa_ext_key($ownerPhone)) {
+        if ($forPhone !== '' && !wa_ext_can_send_in($r, $forPhone) && !wa_ext_available((string)($r['owner_phone'] ?? ''))) {
             continue;
         }
         $zone = trim((string)($r['zone'] ?? '')) !== '' ? (string)$r['zone'] : null;
@@ -817,7 +817,7 @@ function cap_auto_seed_cards(int $single, int $multi, string $mode = 'random', s
     $newTargets = $alternate ? cap_auto_seed_new_group_targets($ownerPhone) : [];
     if ($onlyExisting && !$targets) {
         return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => 0, 'new_groups' => 0,
-            'error' => 'Nenhum grupo já criado pela extensão ' . ($ownerPhone !== '' ? 'do número ' . $ownerPhone : 'de um número conectado') . ' (nos últimos 2 dias). Faça antes uma captação que crie os grupos, ou escolha "Espalhar pelo Rio".'];
+            'error' => 'Nenhum grupo já criado que ' . ($ownerPhone !== '' ? 'o número ' . $ownerPhone : 'um número conectado') . ' possa usar (nos últimos 2 dias). Faça antes uma captação que crie os grupos, ou escolha "Espalhar pelo Rio".'];
     }
     if ($alternate && !$newTargets) {
         return ['created' => 0, 'first' => '', 'last' => '', 'subs' => 0, 'groups' => count($targets), 'new_groups' => 0,

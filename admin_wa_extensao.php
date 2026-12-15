@@ -164,7 +164,8 @@ echo '</form></section>';
 // ---------- Números ----------
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Extensões que já falaram com o sistema</div>';
 echo '<div class="xMuted" style="margin-bottom:10px">Cada computador capta pelo número da extensão dele: o sistema reconhece pela conexão de internet e, se houver dúvida (dois computadores na mesma internet), pergunta uma vez e guarda no navegador. '
-    . 'A <strong>padrão</strong> vale quando a captação não tem um computador definido. Cada número usa só os grupos criados por ele.</div>';
+    . 'A <strong>padrão</strong> vale quando a captação não tem um computador definido. Todos os números desta lista (em uso nos últimos 30 dias) entram como <strong>administradores</strong> dos grupos de captação, '
+    . 'então qualquer um envia no mesmo grupo. Num grupo antigo em que um número ainda não é admin, o dono envia da primeira vez e coloca ele; se o dono estiver offline, o número cria outro grupo.</div>';
 if (!$devices) {
     echo '<div class="xMuted">Nenhuma ainda. Depois de configurar a URL e o token na extensão, o número aparece aqui em poucos segundos.</div>';
 } else {
