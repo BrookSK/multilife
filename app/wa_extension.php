@@ -261,6 +261,21 @@ function wa_ext_device_touch(string $phone, ?bool $waReady, string $version, boo
     $ip = mb_substr((string)($_SERVER['REMOTE_ADDR'] ?? ''), 0, 64);
     try {
         if ($isClaim) {
+            if ($waReady !== false) {
+                // Acabou de (re)conectar: descansa antes da primeira tarefa. A fila saindo no instante
+                // da conexão parece robô e o WhatsApp pode derrubar a sessão.
+                $rest = max(0, wa_ext_limit('reconnect_rest_min'));
+                $silence = WA_EXT_RECONNECT_SILENCE_SECONDS;
+                $notReady = WA_EXT_RECONNECT_NOT_READY_SECONDS;
+                db()->prepare('INSERT IGNORE INTO wa_extension_devices (phone) VALUES (?)')->execute([$phone]);
+                db()->prepare("UPDATE wa_extension_devices SET
+                        rest_until = IF(COALESCE(last_ready_at, last_claim_at) IS NULL
+                            OR GREATEST(COALESCE(last_ready_at, last_claim_at), COALESCE(last_event_at, '2000-01-01')) < DATE_SUB(NOW(), INTERVAL $silence SECOND)
+                            OR (wa_ready = 0 AND COALESCE(last_ready_at, last_claim_at) < DATE_SUB(NOW(), INTERVAL $notReady SECOND)),
+                            DATE_ADD(NOW(), INTERVAL $rest MINUTE), rest_until),
+                        last_ready_at = NOW()
+                    WHERE phone = ?")->execute([$phone]);
+            }
             db()->prepare('INSERT INTO wa_extension_devices (phone, last_claim_at, wa_ready, version, ip) VALUES (:p, NOW(), :r, :v, :ip)
                            ON DUPLICATE KEY UPDATE last_claim_at = NOW(), wa_ready = VALUES(wa_ready), version = VALUES(version), ip = VALUES(ip)')
                 ->execute(['p' => $phone, 'r' => $waReady === false ? 0 : 1, 'v' => mb_substr($version, 0, 20), 'ip' => $ip]);
@@ -1648,9 +1663,14 @@ function wa_ext_handle_reaction(array $data, string $envPhone): string
     // Quem não vira interesse: o próprio número que enviou e a equipe que foi como admin.
     $selfKey = wa_ext_key((string)($log['sender_phone'] ?? '') ?: $envPhone);
     $ignoreKeys = $selfKey !== '' ? [$selfKey => true] : [];
-    $tq = db()->prepare("SELECT payload FROM wa_extension_tasks WHERE dispatch_log_id = ? AND type = 'captacao' ORDER BY id DESC LIMIT 1");
+    $tq = db()->prepare("SELECT payload, group_id FROM wa_extension_tasks WHERE dispatch_log_id = ? AND type = 'captacao' ORDER BY id DESC LIMIT 1");
     $tq->execute([(int)$log['id']]);
-    $taskPayload = json_decode((string)($tq->fetchColumn() ?: ''), true);
+    $tRow = $tq->fetch(PDO::FETCH_ASSOC) ?: [];
+    $taskPayload = json_decode((string)($tRow['payload'] ?? ''), true);
+    // Quem já era admin confirmado do grupo não vai na tarefa, mas continua sendo equipe.
+    foreach (wa_ext_group_admins((int)($tRow['group_id'] ?? 0)) as $ak => $_) {
+        $ignoreKeys[$ak] = true;
+    }
     foreach ((array)($taskPayload['admins'] ?? []) as $a) {
         $ignoreKeys[wa_ext_key((string)$a)] = true;
     }

@@ -130,6 +130,7 @@ $fields = [
     ['gap_max_sec', 'Intervalo máximo entre grupos novos (segundos)', '600 = 10 min; o sistema sorteia entre os dois'],
     ['task_gap_min_sec', 'Pausa mínima entre tarefas do número (segundos)', 'Nunca abaixo de 30'],
     ['task_gap_max_sec', 'Pausa máxima entre tarefas do número (segundos)', 'Sorteada a cada tarefa; pelo menos 30 s acima da mínima'],
+    ['reconnect_rest_min', 'Descanso depois de reconectar (minutos)', 'Nenhuma tarefa sai logo que o WhatsApp Web conecta; 0 = sem descanso'],
     ['groups_hour', 'Grupos criados por hora', ''],
     ['groups_day', 'Grupos criados por dia (24 h)', 'Só vale com "Sem teto de grupos por dia" desmarcado'],
     ['people_per_task', 'Pessoas por captação', 'Criação + adição; não passe de 10'],
