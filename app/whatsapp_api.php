@@ -866,6 +866,26 @@ final class WhatsAppApi
     public function getApiKey(): string { return $this->apiKey; }
     public function getInstance(): string { return $this->instance; }
 
+    /**
+     * "Encaminhada" (options['forwarded']): só o GOWA marca a mensagem com a etiqueta.
+     * Nos outros provedores o campo não vai (podem recusar campo desconhecido) e a
+     * mensagem sai como uma mensagem nova comum.
+     */
+    private function applyForwarded(array &$body, array &$options): void
+    {
+        $fw = !empty($options['forwarded']);
+        unset($options['forwarded']);
+        if ($fw && function_exists('wa_instance_provider') && wa_instance_provider($this->instance) === 'gowa') {
+            $body['forwarded'] = true;
+        }
+    }
+
+    /** O número envia com a etiqueta "Encaminhada"? (hoje: só pelo GOWA) */
+    public function supportsForwardedLabel(): bool
+    {
+        return function_exists('wa_instance_provider') && wa_instance_provider($this->instance) === 'gowa';
+    }
+
     private function inst(?string $instanceName = null): string
     {
         $i = (string)($instanceName ?? $this->instance);
@@ -1258,6 +1278,7 @@ final class WhatsAppApi
                 unset($options[$k]);
             }
         }
+        $this->applyForwarded($body, $options);
         if (!empty($options)) {
             $body['options'] = (object)$options;
         }
@@ -1293,6 +1314,7 @@ final class WhatsAppApi
                 $body[$k] = $options[$k];
             }
         }
+        $this->applyForwarded($body, $options);
         try {
             return $this->request('POST', '/message/sendMedia/' . $this->inst(), [], $body, 120);
         } finally {
@@ -1316,6 +1338,7 @@ final class WhatsAppApi
         if (isset($options['delay'])) {
             $body['delay'] = $options['delay'];
         }
+        $this->applyForwarded($body, $options);
         try {
             return $this->request('POST', '/message/sendWhatsAppAudio/' . $this->inst(), [], $body, 120);
         } finally {
@@ -1354,12 +1377,11 @@ final class WhatsAppApi
     public function sendSticker(string $number, string $image, array $options = []): array
     {
         $sticker = wa_media_for_api($image);
+        $body = ['number' => $number, 'sticker' => $sticker];
+        $this->applyForwarded($body, $options);
+        $body['options'] = (object)$options;
         try {
-            return $this->request('POST', '/message/sendSticker/' . $this->inst(), [], [
-                'number' => $number,
-                'sticker' => $sticker,
-                'options' => (object)$options,
-            ]);
+            return $this->request('POST', '/message/sendSticker/' . $this->inst(), [], $body);
         } finally {
             wa_media_outbox_release($sticker);
         }

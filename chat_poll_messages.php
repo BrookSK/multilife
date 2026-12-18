@@ -61,7 +61,8 @@ try {
             sender_name,
             participant_jid,
             external_message_id" . (chat_send_error_column() ? ",
-            send_error" : '') . "
+            send_error" : '') . (chat_forward_column() ? ",
+            is_forwarded" : '') . "
         FROM chat_messages
         WHERE remote_jid = ?
           AND " . $cursorSql . $instSql . "
