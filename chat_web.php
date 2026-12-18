@@ -2212,10 +2212,13 @@ echo '.wa-media-missing-err{font-size:12px;color:#b42318;line-height:1.4}';
 echo '.wa-signature-btn{font-size:12px;font-weight:600;padding:4px 10px;border-radius:14px;border:1px solid #d1d7db;background:#fff;color:#667781;cursor:pointer;white-space:nowrap;align-self:center}';
 echo '.wa-signature-btn.on{border-color:#00a884;background:#e7f8f4;color:#00a884}';
 echo '.whatsapp-message-time{font-size:11px;color:#667781;margin-top:4px;text-align:right}';
-// Encaminhar: botão discreto (aparece ao passar o mouse; no celular fica sempre visível)
-echo '.wa-fwd-btn{background:none;border:none;padding:0 8px 0 0;margin:0;font-size:11px;font-weight:600;color:#667781;cursor:pointer;opacity:0;transition:opacity .15s}';
-echo '.whatsapp-message:hover .wa-fwd-btn,.wa-fwd-btn:focus{opacity:1}.wa-fwd-btn:hover{color:#00a884}';
-echo '@media (hover:none),(pointer:coarse){.wa-fwd-btn{opacity:.75;padding:4px 10px 4px 0}}';
+// Encaminhar: botão redondo ao lado do balão, sempre visível (à esquerda nas mensagens
+// enviadas, à direita nas recebidas, como no WhatsApp)
+echo '.whatsapp-message{align-items:center;gap:6px}';
+echo '.wa-fwd-btn{flex:0 0 30px;width:30px;height:30px;border-radius:50%;border:none;background:rgba(0,0,0,.06);color:#54656f;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;opacity:.7;transition:opacity .15s,background .15s}';
+echo '.wa-fwd-btn svg{width:16px;height:16px}';
+echo '.whatsapp-message.out .wa-fwd-btn{order:-1}';
+echo '.whatsapp-message:hover .wa-fwd-btn,.wa-fwd-btn:focus-visible{opacity:1}.wa-fwd-btn:hover{background:rgba(0,168,132,.15);color:#008069}';
 echo '.wa-fwd-label{font-size:12px;font-style:italic;color:#667781;margin-bottom:3px}';
 echo '.wa-fwd-modal{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:none;align-items:center;justify-content:center}';
 echo '.wa-fwd-modal.show{display:flex}';
@@ -3404,9 +3407,9 @@ if (empty($selectedChat)) {
                 echo '</div>';
             }
             
-            // Encaminhar (app/chat_forward.php): o id da linha vem do balão (data-row-id)
-            $fwdBtn = !empty($msg['id']) ? '<button type="button" class="wa-fwd-btn" onclick="chatForwardOpen(this)" title="Encaminhar esta mensagem">↪ Encaminhar</button>' : '';
-            echo '<div class="whatsapp-message-time">' . $fwdBtn . h($timestamp) . '</div>';
+            // O botão Encaminhar é posto ao lado do balão pelo chat_web_functions.js
+            // (chatForwardEnsureButtons), também nas mensagens recém-enviadas.
+            echo '<div class="whatsapp-message-time">' . h($timestamp) . '</div>';
             // API oficial: a Meta avisou que não entregou (ex.: fora das 24 h, número sem WhatsApp)
             if ($isFromMe && !empty($msg['sendError'])) {
                 echo '<div class="whatsapp-send-error">⚠️ Não entregue: ' . h((string)$msg['sendError']) . '</div>';

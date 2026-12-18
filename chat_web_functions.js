@@ -1176,8 +1176,7 @@ function appendMessageToDOM(msg) {
     html += '</div>';
   }
   
-  const fwdBtn = msg.id ? '<button type="button" class="wa-fwd-btn" onclick="chatForwardOpen(this)" title="Encaminhar esta mensagem">↪ Encaminhar</button>' : '';
-  html += '<div class="whatsapp-message-time">' + fwdBtn + escapeHtml(timestamp) + '</div>';
+  html += '<div class="whatsapp-message-time">' + escapeHtml(timestamp) + '</div>';
   if (isFromMe && msg.send_error) {
     html += '<div class="whatsapp-send-error">⚠️ Não entregue: ' + escapeHtml(msg.send_error) + '</div>';
   }
@@ -1682,6 +1681,42 @@ console.log("✅ Chat Web Functions carregadas com sucesso");
 // ============================================================================
 var chatFwd = { rowId: 0, picked: {}, timer: null, seq: 0, sending: false };
 var CHAT_FWD_MAX = 5;
+
+// Botão ao lado de cada balão que já tem id no banco (data-row-id). Vale para as
+// mensagens da página, as que chegam pelo polling e a recém-enviada (o id dela chega
+// na resposta do envio): um observador põe o botão assim que o id aparece.
+function chatForwardEnsureButtons(root) {
+  var scope = root || document;
+  var list = scope.querySelectorAll ? scope.querySelectorAll('.whatsapp-message[data-row-id]') : [];
+  for (var i = 0; i < list.length; i++) {
+    var el = list[i];
+    if (el.querySelector(':scope > .wa-fwd-btn')) continue;
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wa-fwd-btn';
+    b.title = 'Encaminhar';
+    b.setAttribute('aria-label', 'Encaminhar mensagem');
+    b.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M14 8V4l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z"/></svg>';
+    b.addEventListener('click', function (ev) { ev.stopPropagation(); chatForwardOpen(this); });
+    el.appendChild(b);
+  }
+}
+
+(function () {
+  function start() {
+    var box = document.getElementById('messagesContainer');
+    if (!box) return;
+    chatForwardEnsureButtons(box);
+    if (!window.MutationObserver) return;
+    var pending = false;
+    new MutationObserver(function () {
+      if (pending) return;
+      pending = true;
+      setTimeout(function () { pending = false; chatForwardEnsureButtons(box); }, 50);
+    }).observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-row-id'] });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
 
 function chatForwardOpen(btn) {
   var wrap = btn && btn.closest ? btn.closest('.whatsapp-message') : null;
