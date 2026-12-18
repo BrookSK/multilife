@@ -1112,6 +1112,9 @@ function appendMessageToDOM(msg) {
   if (window.chatId && window.chatId.includes('@g.us') && !isFromMe && senderName) {
     html += '<div style="font-size:12px;font-weight:600;color:#06cf9c;margin-bottom:4px">' + escapeHtml(senderName) + '</div>';
   }
+  if (msg.is_forwarded == 1) {
+    html += '<div class="wa-fwd-label">↪ Encaminhada</div>';
+  }
   
   // Mensagem citada (reply)
   if (quotedText) {
@@ -1173,7 +1176,8 @@ function appendMessageToDOM(msg) {
     html += '</div>';
   }
   
-  html += '<div class="whatsapp-message-time">' + escapeHtml(timestamp) + '</div>';
+  const fwdBtn = msg.id ? '<button type="button" class="wa-fwd-btn" onclick="chatForwardOpen(this)" title="Encaminhar esta mensagem">↪ Encaminhar</button>' : '';
+  html += '<div class="whatsapp-message-time">' + fwdBtn + escapeHtml(timestamp) + '</div>';
   if (isFromMe && msg.send_error) {
     html += '<div class="whatsapp-send-error">⚠️ Não entregue: ' + escapeHtml(msg.send_error) + '</div>';
   }
@@ -1670,3 +1674,181 @@ style.textContent = `
 document.head.appendChild(style);
 
 console.log("✅ Chat Web Functions carregadas com sucesso");
+
+// ============================================================================
+// ENCAMINHAR MENSAGEM (até 5 conversas/grupos). Backend: chat_forward_post.php
+// (envio) e chat_forward_targets.php (lista de conversas). Pelo GOWA a mensagem
+// chega com a etiqueta "Encaminhada".
+// ============================================================================
+var chatFwd = { rowId: 0, picked: {}, timer: null, seq: 0, sending: false };
+var CHAT_FWD_MAX = 5;
+
+function chatForwardOpen(btn) {
+  var wrap = btn && btn.closest ? btn.closest('.whatsapp-message') : null;
+  var rowId = wrap ? parseInt(wrap.getAttribute('data-row-id') || '0', 10) : 0;
+  var modal = document.getElementById('forwardModal');
+  if (!rowId || !modal) { alert('Esta mensagem ainda está sendo gravada. Tente de novo em alguns segundos.'); return; }
+  chatFwd.rowId = rowId;
+  chatFwd.picked = {};
+  chatFwd.sending = false;
+  // Prévia: texto do balão ou o tipo do arquivo
+  var bubble = wrap.querySelector('.whatsapp-message-bubble');
+  var txtEl = bubble ? bubble.querySelector('.whatsapp-message-text') : null;
+  var preview = txtEl ? txtEl.textContent.trim() : '';
+  if (bubble) {
+    var kind = bubble.querySelector('img') ? '📷 Imagem' : (bubble.querySelector('video') ? '🎬 Vídeo' : (bubble.querySelector('audio') ? '🎤 Áudio'
+      : (bubble.querySelector('a[download]') ? '📄 Documento' : '')));
+    if (kind) { preview = kind + (preview ? ': ' + preview : ''); }
+  }
+  document.getElementById('fwdPreview').textContent = preview || 'Mensagem';
+  var sel = document.getElementById('fwdInstance');
+  var cur = (typeof chatCurrentInstance === 'function') ? chatCurrentInstance() : '';
+  if (sel && cur) {
+    for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === cur) { sel.value = cur; break; } }
+  }
+  document.getElementById('fwdSearch').value = '';
+  document.getElementById('fwdManual').value = '';
+  chatForwardMsg('', '');
+  chatForwardRenderChips();
+  modal.classList.add('show');
+  chatForwardLoad('');
+  setTimeout(function () { var s = document.getElementById('fwdSearch'); if (s && window.matchMedia('(hover:hover)').matches) s.focus(); }, 50);
+}
+
+function chatForwardClose() {
+  var modal = document.getElementById('forwardModal');
+  if (modal) modal.classList.remove('show');
+}
+
+function chatForwardMsg(text, cls) {
+  var el = document.getElementById('fwdMsg');
+  if (!el) return;
+  el.className = 'wa-fwd-msg' + (cls ? ' ' + cls : '');
+  el.textContent = text || '';
+}
+
+function chatForwardSearch() {
+  clearTimeout(chatFwd.timer);
+  chatFwd.timer = setTimeout(function () { chatForwardLoad(document.getElementById('fwdSearch').value.trim()); }, 300);
+}
+
+function chatForwardLoad(q) {
+  var list = document.getElementById('fwdList');
+  var seq = ++chatFwd.seq;
+  list.innerHTML = '<div style="padding:12px;color:#667781;font-size:13px">Carregando…</div>';
+  fetch('/chat_forward_targets.php?q=' + encodeURIComponent(q), { credentials: 'same-origin', cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (seq !== chatFwd.seq) return; // chegou depois de outra busca
+      var items = (d && d.targets) || [];
+      if (!items.length) {
+        list.innerHTML = '<div style="padding:12px;color:#667781;font-size:13px">Nenhuma conversa encontrada. Digite o número em "Outro número".</div>';
+        return;
+      }
+      list.innerHTML = items.map(function (t) {
+        var on = !!chatFwd.picked[t.jid];
+        return '<label class="wa-fwd-item"><input type="checkbox" value="' + escapeHtml(t.jid) + '"' + (on ? ' checked' : '')
+          + ' data-name="' + escapeHtml(t.name) + '" onchange="chatForwardToggle(this)">'
+          + '<span class="n"><b>' + escapeHtml(t.name) + '</b>' + (t.sub ? '<small>' + escapeHtml(t.sub) + '</small>' : '') + '</span>'
+          + (t.kind === 'grupo' ? '<span class="wa-fwd-tag">Grupo</span>' : '') + '</label>';
+      }).join('');
+    })
+    .catch(function () {
+      if (seq === chatFwd.seq) list.innerHTML = '<div style="padding:12px;color:#b42318;font-size:13px">Não foi possível carregar as conversas.</div>';
+    });
+}
+
+function chatForwardToggle(cb) {
+  if (cb.checked) {
+    if (Object.keys(chatFwd.picked).length >= CHAT_FWD_MAX) {
+      cb.checked = false;
+      chatForwardMsg('Escolha no máximo ' + CHAT_FWD_MAX + ' destinos por vez.', 'err');
+      return;
+    }
+    chatFwd.picked[cb.value] = cb.getAttribute('data-name') || cb.value;
+  } else {
+    delete chatFwd.picked[cb.value];
+  }
+  chatForwardMsg('', '');
+  chatForwardRenderChips();
+}
+
+function chatForwardAddManual() {
+  var inp = document.getElementById('fwdManual');
+  var d = (inp.value || '').replace(/\D+/g, '');
+  if (d.length === 10 || d.length === 11) d = '55' + d;
+  if (d.length < 12 || d.length > 15) { chatForwardMsg('Número inválido. Use DDD + número, ex.: 21999998888.', 'err'); return; }
+  var jid = d + '@s.whatsapp.net';
+  if (!chatFwd.picked[jid] && Object.keys(chatFwd.picked).length >= CHAT_FWD_MAX) {
+    chatForwardMsg('Escolha no máximo ' + CHAT_FWD_MAX + ' destinos por vez.', 'err');
+    return;
+  }
+  chatFwd.picked[jid] = d;
+  inp.value = '';
+  chatForwardMsg('', '');
+  chatForwardRenderChips();
+}
+
+function chatForwardRemove(jid) {
+  delete chatFwd.picked[jid];
+  var cbs = document.querySelectorAll('#fwdList input[type=checkbox]');
+  for (var i = 0; i < cbs.length; i++) { if (cbs[i].value === jid) cbs[i].checked = false; }
+  chatForwardRenderChips();
+}
+
+function chatForwardRenderChips() {
+  var box = document.getElementById('fwdChips');
+  var keys = Object.keys(chatFwd.picked);
+  box.innerHTML = keys.map(function (j) {
+    return '<span class="wa-fwd-chip"><span>' + escapeHtml(chatFwd.picked[j]) + '</span><button type="button" title="Tirar" data-jid="' + escapeHtml(j)
+      + '" onclick="chatForwardRemove(this.getAttribute(\'data-jid\'))">×</button></span>';
+  }).join('');
+  var btn = document.getElementById('fwdSend');
+  btn.disabled = keys.length === 0 || chatFwd.sending;
+  btn.textContent = keys.length > 1 ? 'Encaminhar para ' + keys.length : 'Encaminhar';
+}
+
+function chatForwardSend() {
+  var keys = Object.keys(chatFwd.picked);
+  if (!keys.length || chatFwd.sending) return;
+  chatFwd.sending = true;
+  var btn = document.getElementById('fwdSend');
+  btn.disabled = true;
+  btn.textContent = 'Encaminhando…';
+  chatForwardMsg('', '');
+  var fd = new FormData();
+  fd.append('message_id', String(chatFwd.rowId));
+  keys.forEach(function (j) { fd.append('targets[]', j); });
+  var sel = document.getElementById('fwdInstance');
+  var inst = sel ? sel.value : ((typeof chatCurrentInstance === 'function') ? chatCurrentInstance() : '');
+  if (inst) fd.append('instance', inst);
+  fetch('/chat_forward_post.php', { method: 'POST', body: fd, credentials: 'same-origin' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      chatFwd.sending = false;
+      var results = (d && d.results) || [];
+      var failed = results.filter(function (x) { return !x.ok; });
+      if (d && d.sent > 0 && !failed.length) {
+        chatForwardMsg('Encaminhada para ' + d.sent + ' conversa(s).' + (d.label ? '' : ' (Por este WhatsApp ela chega como mensagem nova, sem a etiqueta "Encaminhada".)'), 'ok');
+        if (keys.indexOf(window.chatId) >= 0 && typeof checkForNewMessages === 'function') { setTimeout(checkForNewMessages, 800); }
+        setTimeout(chatForwardClose, d.label ? 1200 : 2600);
+        if (typeof refreshChatList === 'function') refreshChatList();
+      } else {
+        var lines = failed.map(function (x) { return (chatFwd.picked[x.target] || x.target) + ': ' + (x.error || 'não enviada'); });
+        // Os que saíram não são reenviados: ficam só os que falharam
+        results.forEach(function (x) { if (x.ok) delete chatFwd.picked[x.target]; });
+        chatForwardMsg(((d && d.sent > 0) ? 'Encaminhada para ' + d.sent + '. ' : '') + 'Não foi: ' + (lines.join(' · ') || (d && d.error) || 'erro desconhecido'), 'err');
+        chatForwardRenderChips();
+      }
+      chatForwardRenderChips();
+    })
+    .catch(function () {
+      chatFwd.sending = false;
+      chatForwardMsg('Sem resposta do servidor. Confira na conversa de destino antes de tentar de novo (pode ter saído).', 'err');
+      chatForwardRenderChips();
+    });
+}
+
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') { var m = document.getElementById('forwardModal'); if (m && m.classList.contains('show')) chatForwardClose(); }
+});

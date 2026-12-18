@@ -154,9 +154,10 @@ function wa_gowa_gateway(string $method, string $path, array $query = [], $body 
             case 'message/sendMedia':
                 return wa_gw_send_media($ctx, $body);
             case 'message/sendWhatsAppAudio':
-                return wa_gw_send_media($ctx, ['number' => $body['number'] ?? '', 'mediatype' => 'audio', 'media' => $body['audio'] ?? '', 'ptt' => true, 'quoted' => $body['quoted'] ?? null]);
+                return wa_gw_send_media($ctx, ['number' => $body['number'] ?? '', 'mediatype' => 'audio', 'media' => $body['audio'] ?? '', 'ptt' => true, 'quoted' => $body['quoted'] ?? null,
+                    'forwarded' => !empty($body['forwarded'])]);
             case 'message/sendSticker':
-                return wa_gw_send_media($ctx, ['number' => $body['number'] ?? '', 'mediatype' => 'sticker', 'media' => $body['sticker'] ?? '']);
+                return wa_gw_send_media($ctx, ['number' => $body['number'] ?? '', 'mediatype' => 'sticker', 'media' => $body['sticker'] ?? '', 'forwarded' => !empty($body['forwarded'])]);
             case 'message/sendReaction':
                 return wa_gw_send_reaction($ctx, $body);
             case 'message/sendLocation':
@@ -540,11 +541,31 @@ function wa_gw_send_text(array $ctx, array $body): array
     if ($mentions) {
         $payload['mentions'] = $mentions;
     }
+    $forwarded = !empty($body['forwarded']);
+    if ($forwarded) {
+        $payload['is_forwarded'] = true; // chega no WhatsApp com a etiqueta "Encaminhada"
+    }
     $res = wa_gowa_http('POST', '/send/message', [], $payload, $ctx['device'], str_ends_with($jid, '@g.us') ? 150 : 45);
     if (!wa_gowa_ok($res)) {
         return wa_gw_send_failed($ctx, $res, $jid, 'Envio');
     }
-    return wa_gw_sent($ctx, $res, $jid, ['conversation' => $text], $quoted);
+    $evo = ['conversation' => $text];
+    return wa_gw_sent($ctx, $res, $jid, $forwarded ? wa_gw_mark_forwarded($evo) : $evo, $quoted);
+}
+
+/** Marca o conteúdo (formato do sistema) como encaminhado: contextInfo.isForwarded. */
+function wa_gw_mark_forwarded(array $evoMessage): array
+{
+    if (isset($evoMessage['conversation'])) {
+        return ['extendedTextMessage' => ['text' => (string)$evoMessage['conversation'], 'contextInfo' => ['isForwarded' => true, 'forwardingScore' => 1]]];
+    }
+    foreach ($evoMessage as $k => $v) {
+        if (is_array($v) && str_ends_with((string)$k, 'Message')) {
+            $evoMessage[$k]['contextInfo'] = array_merge((array)($v['contextInfo'] ?? []), ['isForwarded' => true, 'forwardingScore' => 1]);
+            break;
+        }
+    }
+    return $evoMessage;
 }
 
 function wa_gw_send_media(array $ctx, array $body): array
@@ -597,6 +618,10 @@ function wa_gw_send_media(array $ctx, array $body): array
     if ($kind === 'audio') {
         $form['ptt'] = $ptt;
     }
+    $forwarded = !empty($body['forwarded']);
+    if ($forwarded) {
+        $form['is_forwarded'] = true; // etiqueta "Encaminhada" no WhatsApp
+    }
     $res = wa_gowa_http('POST', $route, [], null, $ctx['device'], 120, ['multipart' => $form]);
     // Nota de voz precisa do ffmpeg no servidor do GOWA: sem ele, manda como áudio comum
     if (!wa_gowa_ok($res) && $kind === 'audio' && $ptt && stripos((string)$res['body_raw'], 'ffmpeg') !== false) {
@@ -616,6 +641,9 @@ function wa_gw_send_media(array $ctx, array $body): array
     }
     if ($kind === 'audio') {
         $evo[$evoKey]['ptt'] = $ptt;
+    }
+    if ($forwarded) {
+        $evo = wa_gw_mark_forwarded($evo);
     }
     return wa_gw_sent($ctx, $res, $jid, $evo, $quoted, strlen($bin) <= 3 * 1048576 ? base64_encode($bin) : '');
 }

@@ -1032,7 +1032,8 @@ if (!empty($selectedChat) && !$chatListOnly) {
                 sender_name as senderName,
                 participant_jid as participantJid,
                 external_message_id as externalMessageId" . (chat_send_error_column() ? ",
-                send_error as sendError" : '') . "
+                send_error as sendError" : '') . (chat_forward_column() ? ",
+                is_forwarded as isForwarded" : '') . "
             FROM chat_messages
             WHERE remote_jid = ?" . $msgInstSql . "
             ORDER BY message_timestamp ASC, id ASC
@@ -1421,6 +1422,31 @@ echo '</form>';
 echo '</div>';
 echo '</div>';
 echo '</div>';
+
+// Modal: Encaminhar mensagem (chat_web_functions.js → chatForward*; envio em chat_forward_post.php)
+echo '<div id="forwardModal" class="wa-fwd-modal" onclick="if(event.target===this)chatForwardClose()">';
+echo '<div class="wa-fwd-box" role="dialog" aria-modal="true" aria-labelledby="fwdTitle">';
+echo '<div class="wa-fwd-head"><h2 id="fwdTitle">Encaminhar mensagem</h2><button type="button" onclick="chatForwardClose()" style="background:none;border:none;font-size:24px;cursor:pointer;color:#54656f" aria-label="Fechar">&times;</button></div>';
+echo '<div class="wa-fwd-body">';
+echo '<div class="wa-fwd-preview" id="fwdPreview"></div>';
+if (count($newChatOptions) > 1) {
+    echo '<label style="font-size:13px;font-weight:600;color:#111b21;margin-bottom:10px">Enviar pelo WhatsApp'
+        . '<select id="fwdInstance" class="wa-fwd-input" style="font-size:14px">';
+    foreach ($newChatOptions as $n => $label) {
+        echo '<option value="' . h($n) . '"' . ($n === $newChatDefault ? ' selected' : '') . '>' . h($label) . '</option>';
+    }
+    echo '</select><span style="font-size:12px;font-weight:400;color:#667781">Em grupo, sai por um número seu que está no grupo.</span></label>';
+}
+echo '<input type="search" id="fwdSearch" class="wa-fwd-input" placeholder="Buscar conversa ou grupo por nome ou número..." autocomplete="off" oninput="chatForwardSearch()">';
+echo '<div class="wa-fwd-list" id="fwdList"></div>';
+echo '<div class="wa-fwd-manual"><input type="tel" id="fwdManual" class="wa-fwd-input" placeholder="Outro número: DDD + número" onkeydown="if(event.key===\'Enter\'){event.preventDefault();chatForwardAddManual();}">'
+    . '<button type="button" onclick="chatForwardAddManual()" style="padding:0 14px;border:1px solid #d1d7db;background:#fff;border-radius:8px;font-weight:600;color:#00a884;cursor:pointer">Adicionar</button></div>';
+echo '<div class="wa-fwd-chips" id="fwdChips"></div>';
+echo '</div>';
+echo '<div class="wa-fwd-foot"><div class="wa-fwd-msg" id="fwdMsg"></div>'
+    . '<button type="button" class="wa-fwd-cancel" onclick="chatForwardClose()">Cancelar</button>'
+    . '<button type="button" class="wa-fwd-send" id="fwdSend" onclick="chatForwardSend()" disabled>Encaminhar</button></div>';
+echo '</div></div>';
 
 // Modal: Criar Grupo
 echo '<div id="createGroupModal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:10000;align-items:center;justify-content:center">';
@@ -2186,6 +2212,34 @@ echo '.wa-media-missing-err{font-size:12px;color:#b42318;line-height:1.4}';
 echo '.wa-signature-btn{font-size:12px;font-weight:600;padding:4px 10px;border-radius:14px;border:1px solid #d1d7db;background:#fff;color:#667781;cursor:pointer;white-space:nowrap;align-self:center}';
 echo '.wa-signature-btn.on{border-color:#00a884;background:#e7f8f4;color:#00a884}';
 echo '.whatsapp-message-time{font-size:11px;color:#667781;margin-top:4px;text-align:right}';
+// Encaminhar: botão discreto (aparece ao passar o mouse; no celular fica sempre visível)
+echo '.wa-fwd-btn{background:none;border:none;padding:0 8px 0 0;margin:0;font-size:11px;font-weight:600;color:#667781;cursor:pointer;opacity:0;transition:opacity .15s}';
+echo '.whatsapp-message:hover .wa-fwd-btn,.wa-fwd-btn:focus{opacity:1}.wa-fwd-btn:hover{color:#00a884}';
+echo '@media (hover:none),(pointer:coarse){.wa-fwd-btn{opacity:.75;padding:4px 10px 4px 0}}';
+echo '.wa-fwd-label{font-size:12px;font-style:italic;color:#667781;margin-bottom:3px}';
+echo '.wa-fwd-modal{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:none;align-items:center;justify-content:center}';
+echo '.wa-fwd-modal.show{display:flex}';
+echo '.wa-fwd-box{background:#fff;border-radius:12px;width:92%;max-width:480px;max-height:86vh;display:flex;flex-direction:column;overflow:hidden}';
+echo '.wa-fwd-head{padding:16px 18px;border-bottom:1px solid #e9edef;display:flex;justify-content:space-between;align-items:center}';
+echo '.wa-fwd-head h2{margin:0;font-size:18px;color:#111b21}';
+echo '.wa-fwd-body{padding:14px 18px;overflow-y:auto;flex:1;min-height:0}';
+echo '.wa-fwd-preview{font-size:13px;color:#54656f;background:#f0f2f5;border-left:3px solid #00a884;border-radius:6px;padding:8px 10px;margin-bottom:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:90px;overflow:hidden}';
+echo '.wa-fwd-input{width:100%;padding:10px 12px;border:1px solid #d1d7db;border-radius:8px;font-size:15px;font-family:inherit;box-sizing:border-box}';
+echo '.wa-fwd-list{margin-top:10px;border:1px solid #e9edef;border-radius:8px;max-height:min(42vh,320px);overflow-y:auto}';
+echo '.wa-fwd-item{display:flex !important;flex-direction:row !important;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid #f0f2f5;cursor:pointer;font-weight:400 !important;font-size:14px !important}';
+echo '.wa-fwd-item:last-child{border-bottom:none}.wa-fwd-item:hover{background:#f5f6f6}';
+echo '.wa-fwd-item input{width:18px !important;height:18px;flex:0 0 18px;margin:0 !important}';
+echo '.wa-fwd-item .n{min-width:0;flex:1}.wa-fwd-item .n b{display:block;font-weight:600;color:#111b21;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}';
+echo '.wa-fwd-item .n small{display:block;color:#667781;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}';
+echo '.wa-fwd-tag{font-size:10px;font-weight:700;border-radius:8px;padding:1px 6px;background:#e7f8f4;color:#008069;flex:0 0 auto}';
+echo '.wa-fwd-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.wa-fwd-chips:empty{display:none}';
+echo '.wa-fwd-chip{font-size:12px;background:#e7f8f4;color:#008069;border-radius:14px;padding:4px 10px;display:inline-flex;gap:6px;align-items:center;max-width:100%}';
+echo '.wa-fwd-chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wa-fwd-chip button{background:none;border:none;color:#008069;cursor:pointer;font-size:14px;padding:0;line-height:1}';
+echo '.wa-fwd-manual{display:flex;gap:8px;margin-top:10px}.wa-fwd-manual input{flex:1;min-width:0}';
+echo '.wa-fwd-foot{padding:12px 18px;border-top:1px solid #e9edef;display:flex;gap:10px;flex-wrap:wrap;align-items:center}';
+echo '.wa-fwd-msg{flex:1 1 100%;font-size:13px;line-height:1.4}.wa-fwd-msg:empty{display:none}.wa-fwd-msg.err{color:#b42318}.wa-fwd-msg.ok{color:#027a48}';
+echo '.wa-fwd-foot button{flex:1;padding:11px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer}';
+echo '.wa-fwd-cancel{background:#f0f2f5;color:#54656f}.wa-fwd-send{background:#00a884;color:#fff}.wa-fwd-send:disabled{opacity:.55;cursor:not-allowed}';
 echo '.whatsapp-input-area{padding:12px 16px;background:#ffffff;border-top:1px solid #d1d7db;display:flex;gap:8px;align-items:flex-end}';
 echo '.whatsapp-input{flex:1;padding:10px 12px;border:none;border-radius:8px;font-size:15px;resize:none;max-height:120px;font-family:inherit}';
 // Linha de ferramentas acima do campo (demanda + assinatura), para não apertar a caixa de digitar
@@ -3142,6 +3196,9 @@ if (empty($selectedChat)) {
             if ($isGroup && !$isFromMe && !empty($senderName)) {
                 echo '<div style="font-size:12px;font-weight:600;color:#06cf9c;margin-bottom:4px">' . h($senderName) . '</div>';
             }
+            if (!empty($msg['isForwarded'])) {
+                echo '<div class="wa-fwd-label">↪ Encaminhada</div>';
+            }
             
             // Renderizar mensagem citada (reply/quoted)
             if (!empty($quotedText)) {
@@ -3347,7 +3404,9 @@ if (empty($selectedChat)) {
                 echo '</div>';
             }
             
-            echo '<div class="whatsapp-message-time">' . h($timestamp) . '</div>';
+            // Encaminhar (app/chat_forward.php): o id da linha vem do balão (data-row-id)
+            $fwdBtn = !empty($msg['id']) ? '<button type="button" class="wa-fwd-btn" onclick="chatForwardOpen(this)" title="Encaminhar esta mensagem">↪ Encaminhar</button>' : '';
+            echo '<div class="whatsapp-message-time">' . $fwdBtn . h($timestamp) . '</div>';
             // API oficial: a Meta avisou que não entregou (ex.: fora das 24 h, número sem WhatsApp)
             if ($isFromMe && !empty($msg['sendError'])) {
                 echo '<div class="whatsapp-send-error">⚠️ Não entregue: ' . h((string)$msg['sendError']) . '</div>';
