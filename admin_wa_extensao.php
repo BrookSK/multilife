@@ -124,7 +124,7 @@ echo '<div class="xMuted" style="margin-bottom:12px">O WhatsApp restringe o núm
     . 'ao primeiro aviso de limite do WhatsApp, suspende o número até alguém liberar. A extensão aplica as mesmas regras como segunda trava. '
     . 'O WhatsApp não publica os limites: estes valores são um ponto de partida.</div>';
 $fields = [
-    ['gap_min_sec', 'Intervalo mínimo entre grupos novos (segundos)', '120 = 2 min'],
+    ['gap_min_sec', 'Intervalo mínimo entre grupos novos (segundos)', '120 = 2 min (recomendado); mínimo 30'],
     ['gap_max_sec', 'Intervalo máximo entre grupos novos (segundos)', '600 = 10 min; o sistema sorteia entre os dois'],
     ['task_gap_min_sec', 'Pausa mínima entre tarefas do número (segundos)', 'Nunca abaixo de 30'],
     ['task_gap_max_sec', 'Pausa máxima entre tarefas do número (segundos)', 'Sorteada a cada tarefa; pelo menos 30 s acima da mínima'],
@@ -156,8 +156,11 @@ echo '<label class="xMode"><input type="checkbox" name="lim[adds_day_skip]" valu
 echo '<label class="xMode"><input type="checkbox" name="lim[warmup_skip]" value="1"' . ($lim['warmup_skip'] ? ' checked' : '') . '><span>Sem o limite de aquecimento (5 grupos por dia no começo)'
     . '<span class="xSmall" style="display:block;font-weight:400">Marcado: o número cria grupos até o teto do dia desde o primeiro dia. '
     . 'Desmarcado: número novo ou liberado depois de restrição cria no máximo 5 grupos por dia nos dias 1 e 2 e 10 nos dias 3 a 5, depois o teto do dia.</span></span></label>';
+echo '<div data-pace-warn style="display:none;border:2px solid #dc2626;background:#fee2e2;border-radius:10px;padding:10px 12px;color:#7f1d1d;font-size:13px;font-weight:600">'
+    . '⚠ Intervalo ou pausa abaixo do recomendado (grupos novos 120 a 600 s, tarefas 30 a 120 s): risco alto de o WhatsApp restringir o número. Se salvar, a tela pede confirmação.</div>';
 echo '<div class="xRow"><button class="btn btnPrimary" type="submit" style="width:auto">Salvar limites</button></div>';
 echo '</form></section>';
+wa_ext_pace_warn_script();
 
 // ---------- Números ----------
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:10px">Extensões que já falaram com o sistema</div>';

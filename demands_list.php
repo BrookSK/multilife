@@ -229,6 +229,9 @@ echo '<a class="btn" href="/dashboard.php">Voltar</a>';
 echo '</div>';
 echo '</div>';
 
+// Contagem do dia: disparadas, enviadas, na fila de processamento e com erro.
+dispatch_stats_render();
+
 // (Removido: aviso de "e-mails aguardando revisão". A caixa de captação agora
 // recebe só e-mails de captação, então não há mais triagem captação/não-captação.)
 
@@ -390,7 +393,8 @@ foreach ($columns as $col) {
                 $styleAttr = ' style="border:2px solid hsl(0,84%,60%);box-shadow:0 0 8px hsla(0,84%,60%,.3)"';
             }
 
-            echo '<a class="kanbanCard" href="/demands_view.php?id=' . (int)$r['id'] . '"' . $styleAttr . '>';
+            // Abre em outra guia: o captador dispara vários cards sem perder o quadro.
+            echo '<a class="kanbanCard" href="/demands_view.php?id=' . (int)$r['id'] . '" target="_blank" rel="noopener"' . $styleAttr . '>';
             echo '<div class="kanbanCardBody">';
             echo '<div class="kanbanCardTop">';
             echo '<div class="kanbanCardTitle"><span style="color:hsl(var(--muted-foreground));font-weight:600;font-size:11px">#' . (int)$r['id'] . '</span> ' . h((string)$r['title']) . '</div>';

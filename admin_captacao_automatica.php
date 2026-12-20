@@ -80,7 +80,15 @@ echo '<div class="caRow"><a class="btn" href="/demands_list.php">← Captação<
 if (!$showForm) {
     echo '<a class="btn btnPrimary" href="/admin_captacao_automatica.php?novo=1">+ Nova automação</a>';
 }
-echo '</div></div></section>';
+echo '</div></div>';
+// Contagem do dia de todas as captações (da tela e das automações).
+dispatch_stats_render();
+echo '</section>';
+
+// ---------- Ritmo do envio (pausas de segurança do número) ----------
+if (function_exists('wa_ext_pace_render')) {
+    wa_ext_pace_render('/admin_captacao_automatica_post.php');
+}
 
 // ---------- Preparar um teste novo ----------
 echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:4px">Preparar um teste novo</div>';
@@ -197,7 +205,8 @@ if ($camp && $report) {
 
     echo '<div class="caNums" style="margin-top:14px">';
     foreach ([
-        [$t['total'], 'captações na fila'], [$t['pendente'], 'esperando a vez'], [$t['iniciado'], 'disparadas'],
+        [$t['total'], 'captações no total'], [$t['pendente'], 'esperando a vez'], [$t['iniciado'], 'disparadas'],
+        [cap_auto_open_count((int)$camp['id']), 'na fila de processamento agora'],
         [$t['ok'], 'captações concluídas'], [$t['falhou'], 'captações com erro'], [$t['pulado'], 'puladas'],
         [$t['grupo_novo'], 'grupos criados agora'], [$t['grupo_existente'], 'em grupo que já existia'], [$t['sem_grupo'], 'sem grupo (erro)'],
         [$t['enviadas'], 'mensagens enviadas'], [$t['confirmadas'], 'confirmadas pelo WhatsApp'], [$t['com_reacao'], 'com reação'],

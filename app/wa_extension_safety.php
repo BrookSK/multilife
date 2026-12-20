@@ -88,7 +88,8 @@ function wa_ext_limits(): array
 function wa_ext_limits_save(array $in): void
 {
     $ranges = [
-        'gap_min_sec' => [60, 3600], 'gap_max_sec' => [60, 7200], 'task_gap_min_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'task_gap_max_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'groups_hour' => [1, 30], 'groups_day' => [1, 60],
+        // Intervalo entre grupos novos: piso de 30 s (antes 60). Abaixo do padrão a tela avisa do risco.
+        'gap_min_sec' => [30, 3600], 'gap_max_sec' => [30, 7200], 'task_gap_min_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'task_gap_max_sec' => [WA_EXT_TASK_GAP_FLOOR, 600], 'groups_hour' => [1, 30], 'groups_day' => [1, 60],
         'adds_day' => [1, 600], 'people_per_task' => [1, 10], 'invites_day' => [0, 100], 'invite_person_days' => [1, 60],
         'action_min_ms' => [1000, 60000], 'action_max_ms' => [1000, 120000], 'hour_start' => [0, 23], 'hour_end' => [1, 24],
         'warmup_skip' => [0, 1], 'groups_day_skip' => [0, 1], 'adds_day_skip' => [0, 1], 'suspend_hours' => [1, 168],
@@ -115,6 +116,143 @@ function wa_ext_limits_save(array $in): void
     foreach ($vals as $k => $v) {
         wa_ext_setting_save('wa_extension.limit.' . $k, (string)$v);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ritmo do envio na tela da captação automática (só as 4 pausas, com aviso)
+// ---------------------------------------------------------------------------
+
+/** As pausas que a tela "Ritmo do envio" mostra (o padrão é o valor recomendado). */
+const WA_EXT_PACE_KEYS = ['gap_min_sec', 'gap_max_sec', 'task_gap_min_sec', 'task_gap_max_sec'];
+
+/**
+ * Grava só as pausas (o resto dos limites e as caixas de marcar ficam como estão).
+ * @return string[] pausas abaixo do recomendado (para o aviso depois de salvar)
+ */
+function wa_ext_pace_save(array $in): array
+{
+    $all = wa_ext_limits();
+    foreach (WA_EXT_PACE_KEYS as $k) {
+        if (isset($in[$k]) && is_numeric($in[$k])) {
+            $all[$k] = (int)$in[$k];
+        }
+    }
+    wa_ext_limits_save($all);
+    return wa_ext_pace_below_recommended();
+}
+
+/** Pausas atuais abaixo do padrão recomendado (texto para o aviso). */
+function wa_ext_pace_below_recommended(): array
+{
+    $names = ['gap_min_sec' => 'intervalo mínimo entre grupos novos', 'gap_max_sec' => 'intervalo máximo entre grupos novos',
+        'task_gap_min_sec' => 'pausa mínima entre tarefas', 'task_gap_max_sec' => 'pausa máxima entre tarefas'];
+    $out = [];
+    foreach (WA_EXT_PACE_KEYS as $k) {
+        $v = wa_ext_limit($k);
+        if ($v < (int)WA_EXT_LIMIT_DEFAULTS[$k]) {
+            $out[] = $names[$k] . ' ' . $v . ' s (recomendado ' . (int)WA_EXT_LIMIT_DEFAULTS[$k] . ' s)';
+        }
+    }
+    return $out;
+}
+
+/**
+ * Script do aviso: em qualquer formulário com os campos lim[gap_min_sec] etc., mostra o
+ * aviso vermelho quando um valor fica abaixo do recomendado e pede confirmação ao salvar.
+ */
+function wa_ext_pace_warn_script(): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    $rec = [];
+    foreach (WA_EXT_PACE_KEYS as $k) {
+        $rec[$k] = (int)WA_EXT_LIMIT_DEFAULTS[$k];
+    }
+    ?>
+<script>
+(function(){
+  var REC = <?= json_encode($rec) ?>;
+  function fmt(s){ s = parseInt(s, 10) || 0; return s >= 60 ? (Math.round(s / 6) / 10).toString().replace('.', ',') + ' min' : s + ' s'; }
+  function below(form){
+    var out = [];
+    Object.keys(REC).forEach(function(k){
+      var el = form.querySelector('[name="lim[' + k + ']"]');
+      if (el && el.value !== '' && parseInt(el.value, 10) < REC[k]) out.push(k);
+    });
+    return out;
+  }
+  function update(form){
+    var low = below(form);
+    Object.keys(REC).forEach(function(k){
+      var el = form.querySelector('[name="lim[' + k + ']"]');
+      if (!el) return;
+      var bad = low.indexOf(k) >= 0;
+      el.style.borderColor = bad ? '#dc2626' : '';
+      el.style.background = bad ? '#fff1f2' : '';
+      var hint = form.querySelector('[data-pace-hint="' + k + '"]');
+      if (hint) hint.textContent = '= ' + fmt(el.value) + (bad ? ' · abaixo do recomendado (' + fmt(REC[k]) + ')' : '');
+    });
+    var warn = form.querySelector('[data-pace-warn]');
+    if (warn) warn.style.display = low.length ? 'block' : 'none';
+  }
+  document.querySelectorAll('form').forEach(function(form){
+    if (!form.querySelector('[name="lim[gap_min_sec]"]')) return;
+    form.addEventListener('input', function(){ update(form); });
+    form.addEventListener('submit', function(e){
+      if (below(form).length && !confirm('ATENÇÃO: pausas abaixo do recomendado aumentam muito o risco de o WhatsApp restringir o número (foi o que aconteceu no teste de 10/12). Salvar mesmo assim?')) {
+        e.preventDefault();
+      }
+    });
+    update(form);
+  });
+})();
+</script>
+<?php
+}
+
+/** Bloco "Ritmo do envio" (tela da captação automática): só as 4 pausas, com o aviso de risco. */
+function wa_ext_pace_render(string $action): void
+{
+    $lim = wa_ext_limits();
+    $on = function_exists('wa_ext_enabled') && wa_ext_enabled();
+    $fields = [
+        ['gap_min_sec', 'Intervalo mínimo entre grupos novos (segundos)', 'Recomendado 120 (2 min). Mínimo aceito: 30.'],
+        ['gap_max_sec', 'Intervalo máximo entre grupos novos (segundos)', 'Recomendado 600 (10 min). O sistema sorteia entre o mínimo e o máximo.'],
+        ['task_gap_min_sec', 'Pausa mínima entre tarefas do número (segundos)', 'Recomendado 30. Mínimo aceito: 30 (a extensão também espera isso).'],
+        ['task_gap_max_sec', 'Pausa máxima entre tarefas do número (segundos)', 'Recomendado 120 (2 min). Sempre pelo menos 30 s acima da mínima.'],
+    ];
+    echo '<section class="card col12"><div style="font-weight:800;font-size:16px;margin-bottom:4px">⏱ Ritmo do envio (segurança do número)</div>';
+    echo '<div class="caMuted" style="margin-bottom:10px">Estas pausas são o que faz uma captação sair a cada 2 a 3 minutos por número. '
+        . '<strong>Grupo novo</strong> espera o intervalo entre grupos novos (sorteado entre o mínimo e o máximo). '
+        . '<strong>Grupo que já existe</strong> e a mensagem de finalização esperam só a pausa entre tarefas. '
+        . 'A extensão do WhatsApp tem o ritmo dela também (⚙ → Limites e ritmo): vale o mais lento dos dois. '
+        . 'Valem para a captação pela extensão' . ($on ? ' (modo atual)' : ' (agora a captação sai pela GOWA, então estas pausas não estão em uso)') . '.</div>';
+    echo '<div style="border:2px solid #fca5a5;background:#fef2f2;border-radius:10px;padding:10px 12px;margin-bottom:12px;color:#7f1d1d;font-size:13px;line-height:1.5">'
+        . '<strong>⚠ Cuidado ao baixar estes valores.</strong> Os valores recomendados são os que funcionaram no teste com 30 grupos. '
+        . 'Com pausas menores o WhatsApp pode <strong>restringir ou bloquear o número</strong> (no teste de 10/12, com 20 s entre tarefas, o número foi restringido e ficou parado). '
+        . 'Se baixar e aparecer aviso de limite, o sistema suspende o número até alguém liberar.</div>';
+    $below = wa_ext_pace_below_recommended();
+    if ($below) {
+        echo '<div class="caMuted" style="margin-bottom:10px;color:#991b1b"><strong>Hoje está abaixo do recomendado:</strong> ' . h(implode('; ', $below)) . '.</div>';
+    }
+    echo '<form method="post" action="' . h($action) . '" style="display:grid;gap:12px"><input type="hidden" name="action" value="ritmo">';
+    echo '<div class="caGrid" style="align-items:start">';
+    foreach ($fields as [$k, $label, $help]) {
+        echo '<label style="align-content:start"><span style="min-height:2.6em;display:flex;align-items:flex-end">' . h($label) . '</span>'
+            . '<input type="number" min="30" max="' . ($k === 'gap_max_sec' ? 7200 : ($k === 'gap_min_sec' ? 3600 : 600)) . '" name="lim[' . h($k) . ']" value="' . (int)$lim[$k] . '">'
+            . '<span class="caSmall" data-pace-hint="' . h($k) . '"></span>'
+            . '<span class="helpText" style="margin-top:0">' . h($help) . '</span></label>';
+    }
+    echo '</div>';
+    echo '<div data-pace-warn style="display:none;border:2px solid #dc2626;background:#fee2e2;border-radius:10px;padding:10px 12px;color:#7f1d1d;font-size:13px;font-weight:600">'
+        . '⚠ Valor abaixo do recomendado: risco alto de o WhatsApp restringir o número. Se salvar, a tela pede confirmação.</div>';
+    echo '<div class="caRow"><button class="btn btnPrimary" type="submit" style="width:auto">Salvar ritmo</button>'
+        . '<a class="btn" href="/admin_wa_extensao.php">Todos os limites da extensão</a></div>';
+    echo '</form></section>';
+    wa_ext_pace_warn_script();
 }
 
 function wa_ext_safety_ensure_schema(): void

@@ -16,7 +16,7 @@ header('Content-Type: application/json; charset=utf-8');
  *
  * Entradas (uma delas):
  *   ?run_id=<id>          um run
- *   ?run_ids=1,2,3        vários runs (máx. 10)
+ *   ?run_ids=1,2,3        vários runs (máx. 50)
  *   ?active=1             runs em andamento disparados pelo usuário logado
  *                         (permite retomar o acompanhamento após recarregar/trocar de página)
  *
@@ -125,14 +125,15 @@ try {
         $st = db()->prepare($select . " WHERE r.created_by_user_id = :uid AND r.group_jid = ''
               AND r.status IN ('queued','processing')
               AND r.updated_at > DATE_SUB(NOW(), INTERVAL 30 MINUTE)
-              ORDER BY r.id DESC LIMIT 10");
+              ORDER BY r.id DESC LIMIT 50");
         $st->execute(['uid' => auth_user_id()]);
         echo json_encode(['ok' => true, 'runs' => array_map('dds_format', $st->fetchAll(PDO::FETCH_ASSOC))], JSON_UNESCAPED_UNICODE);
         exit;
     }
 
     if (isset($_GET['run_ids'])) {
-        $ids = array_slice(array_values(array_filter(array_map('intval', explode(',', (string)$_GET['run_ids'])), static fn($x) => $x > 0)), 0, 10);
+        // Até 50: com várias captações disparadas, as que passavam de 10 sumiam do acompanhamento.
+        $ids = array_slice(array_values(array_filter(array_map('intval', explode(',', (string)$_GET['run_ids'])), static fn($x) => $x > 0)), 0, 50);
         if (!$ids) {
             echo json_encode(['ok' => true, 'runs' => []]);
             exit;

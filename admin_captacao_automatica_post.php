@@ -62,6 +62,15 @@ try {
         audit_log('create', 'cap_auto_campaigns', (string)$r['id'], null, ['captacoes' => $r['count']]);
         $back('success', 'Automação criada com ' . $r['count'] . ' captação(ões).' . (!empty($_POST['start']) ? ' A primeira sai no próximo minuto (cron).' : ' Clique em "Começar" quando quiser.'), '?id=' . $r['id']);
     }
+    if ($action === 'ritmo') {
+        wa_ext_ensure_schema();
+        $below = wa_ext_pace_save(is_array($_POST['lim'] ?? null) ? $_POST['lim'] : []);
+        $saved = array_intersect_key(wa_ext_limits(), array_flip(WA_EXT_PACE_KEYS));
+        audit_log('update', 'admin_settings', 'wa_extension.limit (ritmo)', null, $saved);
+        $txt = 'Ritmo salvo: grupos novos a cada ' . $saved['gap_min_sec'] . ' a ' . $saved['gap_max_sec'] . ' s; pausa entre tarefas de '
+            . $saved['task_gap_min_sec'] . ' a ' . $saved['task_gap_max_sec'] . ' s. Vale a partir da próxima captação entregue à extensão.';
+        $back($below ? 'error' : 'success', $below ? $txt . ' ATENÇÃO: abaixo do recomendado (' . implode('; ', $below) . '). Risco de o WhatsApp restringir o número.' : $txt, $id > 0 ? '?id=' . $id : '');
+    }
     $c = cap_auto_campaign($id);
     if ($c === null) {
         $back('error', 'Automação não encontrada.');
