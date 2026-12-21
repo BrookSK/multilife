@@ -2220,6 +2220,23 @@ echo '.wa-fwd-btn svg{width:16px;height:16px}';
 echo '.whatsapp-message.out .wa-fwd-btn{order:-1}';
 echo '.whatsapp-message:hover .wa-fwd-btn,.wa-fwd-btn:focus-visible{opacity:1}.wa-fwd-btn:hover{background:rgba(0,168,132,.15);color:#008069}';
 echo '.wa-fwd-label{font-size:12px;font-style:italic;color:#667781;margin-bottom:3px}';
+// Atribuir Paciente: busca de cards (chatDemandPick* em chat_web_functions.js)
+echo '.dem-pick{margin-bottom:12px}';
+echo '.dem-pick-input{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #d1d7db;border-radius:8px;font-size:14px}';
+echo '.dem-pick-input:focus{outline:none;border-color:#00a884;box-shadow:0 0 0 3px rgba(0,168,132,.15)}';
+echo '.dem-pick-hint{font-size:12px;color:#667781;margin:6px 2px 0;line-height:1.4}';
+echo '.dem-pick-list{max-height:300px;overflow-y:auto;margin-top:6px;border:1px solid #e9edef;border-radius:8px;display:none}';
+echo '.dem-pick-list.show{display:block}';
+echo '.dem-pick-group{font-size:11px;font-weight:700;color:#54656f;text-transform:uppercase;letter-spacing:.3px;padding:8px 10px 4px;background:#f7f8fa;position:sticky;top:0}';
+echo '.dem-pick-item{display:block;width:100%;text-align:left;background:#fff;border:0;border-top:1px solid #f0f2f5;padding:8px 10px;cursor:pointer;font:inherit;color:#111b21}';
+echo '.dem-pick-item:hover,.dem-pick-item:focus-visible{background:#f0faf7;outline:none}';
+echo '.dem-pick-item b{font-size:13px;display:block;overflow-wrap:anywhere}';
+echo '.dem-pick-item span{font-size:12px;color:#667781;display:block;margin-top:2px;overflow-wrap:anywhere}';
+echo '.dem-pick-item .dem-pick-tag{display:inline-block;margin-top:0;font-size:10px;font-weight:700;background:#dcfce7;color:#166534;border-radius:999px;padding:1px 6px;margin-left:4px;vertical-align:middle}';
+echo '.dem-pick-empty{font-size:13px;color:#667781;padding:10px}';
+echo '.dem-pick-chosen{border:1px solid #00a884;background:#f0faf7;border-radius:8px;padding:8px 10px;font-size:13px;display:flex;gap:8px;align-items:flex-start}';
+echo '.dem-pick-chosen>div{flex:1;min-width:0;overflow-wrap:anywhere}';
+echo '.dem-pick-chosen button{background:#fff;border:1px solid #d1d7db;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:600;cursor:pointer;color:#54656f;flex-shrink:0}';
 echo '.wa-fwd-modal{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:none;align-items:center;justify-content:center}';
 echo '.wa-fwd-modal.show{display:flex}';
 echo '.wa-fwd-box{background:#fff;border-radius:12px;width:92%;max-width:480px;max-height:86vh;display:flex;flex-direction:column;overflow:hidden}';
@@ -3767,34 +3784,31 @@ if (!empty($selectedChat)) {
             }
         }
         
-        // Buscar demands assumidas pelo usuário logado que estão disponíveis
+        // Cards assumidos pelo usuário logado que estão disponíveis. Antes: <select> com os 50
+        // mais novos (com centenas de cards ficava difícil achar e os antigos nem apareciam).
+        // Agora: busca (nº, título, especialidade, cidade, paciente) em TODOS os cards, com os
+        // cards em que este profissional reagiu primeiro (chat_demand_search.php +
+        // chatDemandPick* em chat_web_functions.js). O <select id="demandSelect"> continua
+        // (oculto) com o card escolhido, porque o resto da tela lê o valor dele.
         try {
             $demandsStmt = db()->prepare("
-                SELECT d.id, d.title, d.specialty, d.location_city, d.location_state, d.status
-                FROM demands d
+                SELECT COUNT(*) FROM demands d
                 WHERE d.assumed_by_user_id = :user_id
                 AND d.status IN ('tratamento_manual', 'em_captacao', 'admitido', 'aguardando_autorizacao')
-                ORDER BY d.created_at DESC
-                LIMIT 50
             ");
             $demandsStmt->execute(['user_id' => auth_user_id()]);
-            $availableDemands = $demandsStmt->fetchAll(PDO::FETCH_ASSOC);
+            $availableDemandsCount = (int)$demandsStmt->fetchColumn();
             
-            if (!empty($availableDemands)) {
-                echo '<select id="demandSelect" style="width:100%;padding:8px;border:1px solid #d1d7db;border-radius:6px;margin-bottom:12px">';
-                echo '<option value="">Selecione um card de captação...</option>';
-                foreach ($availableDemands as $demand) {
-                    $location = trim($demand['location_city'] ?? '');
-                    if (!empty($demand['location_state'])) {
-                        $location .= '/' . $demand['location_state'];
-                    }
-                    $specialty = $demand['specialty'] ?? '';
-                    $label = '#' . $demand['id'] . ' - ' . $demand['title'];
-                    if ($specialty) $label .= ' (' . $specialty . ')';
-                    if ($location) $label .= ' - ' . $location;
-                    echo '<option value="' . (int)$demand['id'] . '" data-user-id="' . ($professionalUserId ?? '') . '">' . h($label) . '</option>';
-                }
-                echo '</select>';
+            if ($availableDemandsCount > 0) {
+                echo '<div class="dem-pick" id="demandPick" data-user-id="' . h((string)($professionalUserId ?? '')) . '" data-jid="' . h($selectedChat) . '">';
+                echo '<div class="dem-pick-chosen" id="demandChosen" style="display:none"></div>';
+                echo '<div id="demandSearchWrap">';
+                echo '<input type="search" id="demandSearch" class="dem-pick-input" placeholder="Buscar card: nº, título, especialidade, cidade ou paciente" autocomplete="off" oninput="chatDemandPickSearch()" onfocus="chatDemandPickOpen()">';
+                echo '<div class="dem-pick-hint" id="demandHint">Você tem ' . $availableDemandsCount . ' card(s) assumido(s). Digite para buscar.</div>';
+                echo '<div class="dem-pick-list" id="demandResults"></div>';
+                echo '</div>';
+                echo '<select id="demandSelect" style="display:none" aria-hidden="true"><option value="">Selecione um card de captação...</option></select>';
+                echo '</div>';
                 
                 echo '<button onclick="openSelectProfessionalModalFromDemand()" style="width:100%;padding:10px;background:#00a884;color:#fff;border:none;border-radius:6px;font-weight:600;cursor:pointer">';
                 echo '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px"><path d="M16 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6M23 11h-6"/></svg>';
@@ -4003,11 +4017,13 @@ async function openSelectProfessionalModal(professionalId = null) {
     const demandId = demandSelect ? demandSelect.value : "";
     
     if (!demandId) {
-        alert("⚠️ Selecione um card de captação no dropdown acima antes de continuar");
-        if (demandSelect) {
-            demandSelect.focus();
-            demandSelect.style.border = "2px solid #f59e0b";
-            setTimeout(() => { demandSelect.style.border = ""; }, 2000);
+        alert("⚠️ Busque e escolha um card de captação acima antes de continuar");
+        // O <select> fica oculto: destaca o campo de busca dos cards.
+        const demandField = document.getElementById("demandSearch") || demandSelect;
+        if (demandField) {
+            demandField.focus();
+            demandField.style.border = "2px solid #f59e0b";
+            setTimeout(() => { demandField.style.border = ""; }, 2000);
         }
         return;
     }

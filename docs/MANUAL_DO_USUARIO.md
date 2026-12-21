@@ -103,7 +103,7 @@ Outros ícones do Chat ao Vivo: **"Em Captação"** (conversas em andamento), **
 
 Com a conversa do profissional aberta, no painel da direita:
 
-1. Em **"Atribuir Paciente"**, escolha o card em **"Selecione um card de captação..."**. Aparecem só os cards que **você assumiu**.
+1. Em **"Atribuir Paciente"**, busque o card no campo **"Buscar card"** (nº, título, especialidade, cidade ou paciente) e clique nele. Aparecem só os cards que **você assumiu**; os cards em que esse profissional reagiu aparecem primeiro. Para escolher outro, clique em **"Trocar"**.
 2. Clique em **"Selecionar Profissional"**.
 3. Preencha **Paciente**, **Profissional**, **Especialidade**, **E-mail da Operadora / Cliente**, **Serviço** e **Valor Acordado (profissional)** — valor **por sessão** que o profissional vai receber.
 4. Clique em **"Enviar Proposta"**. O card vai para a **Autorização**.

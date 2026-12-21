@@ -1887,3 +1887,179 @@ function chatForwardSend() {
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape') { var m = document.getElementById('forwardModal'); if (m && m.classList.contains('show')) chatForwardClose(); }
 });
+
+// ---------------------------------------------------------------------------
+// Atribuir Paciente: busca do card (chat_web.php → #demandPick; chat_demand_search.php)
+// Com centenas de cards, a lista inteira num <select> ficava impossível de usar. Aqui o
+// usuário busca por nº, título, especialidade, cidade ou paciente; os cards em que este
+// profissional reagiu aparecem primeiro. O card escolhido vai para o <select id="demandSelect">
+// (oculto), que é o que o resto da tela lê.
+// ---------------------------------------------------------------------------
+var chatDemandPick = { timer: null, seq: 0, items: [], lastQ: null };
+
+function chatDemandPickEsc(s) {
+  var d = document.createElement("div");
+  d.textContent = String(s == null ? "" : s);
+  return d.innerHTML;
+}
+
+function chatDemandPickFetch(q) {
+  var box = document.getElementById("demandPick");
+  var list = document.getElementById("demandResults");
+  if (!box || !list) return;
+  var seq = ++chatDemandPick.seq;
+  chatDemandPick.lastQ = q;
+  if (!list.innerHTML) list.innerHTML = '<div class="dem-pick-empty">Buscando…</div>';
+  fetch("/chat_demand_search.php?q=" + encodeURIComponent(q) + "&jid=" + encodeURIComponent(box.dataset.jid || ""), {
+    headers: { "X-Requested-With": "XMLHttpRequest" }
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      if (seq !== chatDemandPick.seq) return; // chegou uma busca mais nova
+      chatDemandPickRender(j, q);
+    })
+    .catch(function () {
+      if (seq === chatDemandPick.seq) list.innerHTML = '<div class="dem-pick-empty">Não foi possível buscar. Tente de novo.</div>';
+    });
+}
+
+function chatDemandPickRender(j, q) {
+  var list = document.getElementById("demandResults");
+  var hint = document.getElementById("demandHint");
+  if (!list) return;
+  if (!j || !j.ok) {
+    list.innerHTML = '<div class="dem-pick-empty">' + chatDemandPickEsc((j && j.error) || "Não foi possível buscar.") + "</div>";
+    list.classList.add("show");
+    return;
+  }
+  chatDemandPick.items = [];
+  var html = "";
+  function row(it) {
+    var i = chatDemandPick.items.push(it) - 1;
+    var sub = [it.specialty, it.location, it.patient ? "Paciente: " + it.patient : "", it.status].filter(Boolean).join(" · ");
+    return '<button type="button" class="dem-pick-item" data-i="' + i + '"><b>#' + it.id + " — " + chatDemandPickEsc(it.title) +
+      (it.interested ? '<span class="dem-pick-tag">reagiu</span>' : "") + "</b><span>" + chatDemandPickEsc(sub) + "</span></button>";
+  }
+  var interested = j.interested || [];
+  if (interested.length) {
+    html += '<div class="dem-pick-group">Este profissional reagiu (' + interested.length + ")</div>";
+    interested.forEach(function (it) { html += row(it); });
+  }
+  var results = (j.results || []).filter(function (it) { return !(q === "" && it.interested); });
+  if (results.length) {
+    html += '<div class="dem-pick-group">' + (q ? "Resultado da busca" : "Mais recentes") + "</div>";
+    results.forEach(function (it) { html += row(it); });
+    if (j.more) html += '<div class="dem-pick-empty">Mostrando os ' + results.length + " primeiros. Digite mais para achar outro card.</div>";
+  }
+  if (!interested.length && !results.length) {
+    html = '<div class="dem-pick-empty">' + (q ? "Nenhum card seu com “" + chatDemandPickEsc(q) + "”." : "Nenhum card disponível.") + "</div>";
+  }
+  list.innerHTML = html;
+  list.classList.add("show");
+  if (hint) {
+    hint.textContent = "Você tem " + j.total + " card(s) assumido(s)." +
+      (interested.length ? " Este profissional reagiu a " + interested.length + " deles (aparecem primeiro)." : "") +
+      (q ? "" : " Digite para buscar.");
+  }
+}
+
+function chatDemandPickOpen() {
+  var list = document.getElementById("demandResults");
+  if (!list) return;
+  var q = (document.getElementById("demandSearch") || {}).value || "";
+  if (chatDemandPick.lastQ === q.trim() && list.innerHTML) {
+    list.classList.add("show");
+    return;
+  }
+  chatDemandPickFetch(q.trim());
+}
+
+function chatDemandPickSearch() {
+  clearTimeout(chatDemandPick.timer);
+  chatDemandPick.timer = setTimeout(function () {
+    var q = ((document.getElementById("demandSearch") || {}).value || "").trim();
+    chatDemandPickFetch(q);
+  }, 250);
+}
+
+function chatDemandPickChoose(it) {
+  var box = document.getElementById("demandPick");
+  var sel = document.getElementById("demandSelect");
+  if (!box || !sel || !it) return;
+  while (sel.options.length > 1) sel.remove(1);
+  var opt = document.createElement("option");
+  opt.value = String(it.id);
+  opt.textContent = it.label;
+  opt.setAttribute("data-user-id", box.dataset.userId || "");
+  sel.appendChild(opt);
+  sel.value = String(it.id);
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  var chosen = document.getElementById("demandChosen");
+  var sub = [it.specialty, it.location, it.status].filter(Boolean).join(" · ");
+  chosen.innerHTML = "<div><b>#" + it.id + " — " + chatDemandPickEsc(it.title) + "</b>" +
+    '<div style="font-size:12px;color:#667781;margin-top:2px">' + chatDemandPickEsc(sub) + "</div></div>" +
+    '<button type="button" onclick="chatDemandPickClear()">Trocar</button>';
+  chosen.style.display = "flex";
+  document.getElementById("demandSearchWrap").style.display = "none";
+  document.getElementById("demandResults").classList.remove("show");
+}
+
+function chatDemandPickClear() {
+  var sel = document.getElementById("demandSelect");
+  if (sel) {
+    sel.value = "";
+    while (sel.options.length > 1) sel.remove(1);
+  }
+  var chosen = document.getElementById("demandChosen");
+  if (chosen) { chosen.style.display = "none"; chosen.innerHTML = ""; }
+  var wrap = document.getElementById("demandSearchWrap");
+  if (wrap) wrap.style.display = "";
+  var input = document.getElementById("demandSearch");
+  if (input) { input.focus(); chatDemandPickOpen(); }
+}
+
+document.addEventListener("click", function (e) {
+  var item = e.target.closest ? e.target.closest(".dem-pick-item") : null;
+  if (item) {
+    chatDemandPickChoose(chatDemandPick.items[parseInt(item.getAttribute("data-i"), 10)]);
+    return;
+  }
+  // Clique fora da busca fecha a lista.
+  var pick = document.getElementById("demandPick");
+  var list = document.getElementById("demandResults");
+  if (pick && list && !pick.contains(e.target)) list.classList.remove("show");
+});
+
+document.addEventListener("keydown", function (e) {
+  if (!e.target || e.target.id !== "demandSearch") return;
+  var list = document.getElementById("demandResults");
+  if (e.key === "Escape" && list) { list.classList.remove("show"); return; }
+  if (e.key === "Enter") {
+    e.preventDefault(); // não envia formulário nenhum
+    if (chatDemandPick.items.length) chatDemandPickChoose(chatDemandPick.items[0]);
+  }
+  if (e.key === "ArrowDown" && list) {
+    var first = list.querySelector(".dem-pick-item");
+    if (first) { e.preventDefault(); first.focus(); }
+  }
+});
+
+// Ao abrir a conversa: se o profissional reagiu a cards seus, já mostra esses primeiro.
+(function () {
+  function init() {
+    var box = document.getElementById("demandPick");
+    if (!box) return;
+    fetch("/chat_demand_search.php?q=&jid=" + encodeURIComponent(box.dataset.jid || ""), { headers: { "X-Requested-With": "XMLHttpRequest" } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.ok || chatDemandPick.seq > 0) return; // o usuário já começou a buscar
+        chatDemandPick.lastQ = "";
+        chatDemandPickRender(j, "");
+        // Só deixa aberta de cara se houver cards em que ele reagiu; senão abre ao clicar na busca.
+        if (!(j.interested || []).length) document.getElementById("demandResults").classList.remove("show");
+      })
+      .catch(function () {});
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();
