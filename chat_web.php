@@ -1768,7 +1768,7 @@ try {
 } catch (Throwable $e) { $quickSpecialties = []; }
 ?>
 <div id="quickProfModal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:10000;align-items:center;justify-content:center;overflow-y:auto">
-  <div style="background:#fff;border-radius:12px;width:90%;max-width:480px;max-height:90vh;overflow:auto;margin:20px 0">
+  <div style="background:#fff;border-radius:12px;width:92%;max-width:760px;max-height:94vh;overflow:auto;margin:20px 0">
     <div style="padding:20px;border-bottom:1px solid #e0e0e0;display:flex;justify-content:space-between;align-items:center">
       <h2 style="margin:0;font-size:19px;color:#111b21">Cadastrar Profissional</h2>
       <button type="button" onclick="closeQuickProfModal()" style="background:none;border:none;font-size:24px;cursor:pointer;color:#54656f">&times;</button>
@@ -1780,43 +1780,52 @@ try {
       <div id="quickProfError" style="display:none;background:#f8d7da;color:#721c24;padding:10px 12px;border-radius:8px;margin-bottom:14px;font-size:13px"></div>
       <div id="quickProfDupWarn" style="display:none;background:#fff3cd;color:#664d03;border:1px solid #ffe69c;padding:12px 14px;border-radius:8px;margin-bottom:14px;font-size:13px"></div>
 
-      <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Nome *</label>
-      <input type="text" id="quickProfName" placeholder="Nome completo" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
-
-      <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Telefone *</label>
-      <input type="text" id="quickProfPhone" placeholder="Ex: 5511999999999" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
-
-      <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">E-mail <span style="color:#8696a0;font-weight:400">(opcional)</span></label>
-      <input type="email" id="quickProfEmail" placeholder="email@exemplo.com" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
-
-      <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Especialidade</label>
-      <select id="quickProfSpecialty" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 16px">
+        <div style="margin-bottom:14px">
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Nome *</label>
+          <input type="text" id="quickProfName" placeholder="Nome completo" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Telefone *</label>
+          <input type="text" id="quickProfPhone" placeholder="Ex: 5511999999999" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">E-mail <span style="color:#8696a0;font-weight:400">(opcional)</span></label>
+          <input type="email" id="quickProfEmail" placeholder="email@exemplo.com" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Especialidade</label>
+          <select id="quickProfSpecialty" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
         <option value="">Selecione...</option>
         <?php foreach ($quickSpecialties as $qsp): ?>
           <option value="<?= h((string)$qsp) ?>"><?= h((string)$qsp) ?></option>
         <?php endforeach; ?>
       </select>
-
-      <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Cidade</label>
-      <input type="text" id="quickProfCity" placeholder="Ex: São Paulo" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
-
-      <div style="display:grid;grid-template-columns:90px 1fr;gap:12px;margin-bottom:14px">
-        <div>
-          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">UF</label>
-          <input type="text" id="quickProfState" maxlength="2" placeholder="SP" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;text-transform:uppercase">
         </div>
-        <div>
-          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Bairro <span style="color:#8696a0;font-weight:400">(a zona sai do bairro)</span></label>
-          <input type="text" id="quickProfNeighborhood" placeholder="Ex: Tatuapé" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+        <div style="margin-bottom:14px">
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Cidade</label>
+          <input type="text" id="quickProfCity" placeholder="Ex: São Paulo" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+        </div>
+        <div style="display:grid;grid-template-columns:80px 1fr;gap:12px;margin-bottom:14px">
+          <div>
+            <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">UF</label>
+            <input type="text" id="quickProfState" maxlength="2" placeholder="SP" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;text-transform:uppercase">
+          </div>
+          <div>
+            <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Bairro <span style="color:#8696a0;font-weight:400">(define a zona)</span></label>
+            <input type="text" id="quickProfNeighborhood" placeholder="Ex: Tatuapé" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+          </div>
+        </div>
+        <div style="margin-bottom:14px">
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Quem indicou <span style="color:#8696a0;font-weight:400">(opcional)</span></label>
+          <input type="text" id="quickProfReferredBy" placeholder="Nome de quem passou o contato" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+        </div>
+        <div style="margin-bottom:14px;display:flex;align-items:flex-end">
+          <label style="display:flex;align-items:center;gap:8px;padding:11px 0;font-size:14px;color:#111b21;cursor:pointer">
+            <input type="checkbox" id="quickProfGroupOptIn"> Aceitou entrar no grupo de captação <span style="color:#8696a0">(só depois do "sim")</span>
+          </label>
         </div>
       </div>
-
-      <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Quem indicou <span style="color:#8696a0;font-weight:400">(opcional)</span></label>
-      <input type="text" id="quickProfReferredBy" placeholder="Nome de quem passou o contato" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
-
-      <label style="display:flex;align-items:center;gap:8px;margin-bottom:20px;font-size:14px;color:#111b21;cursor:pointer">
-        <input type="checkbox" id="quickProfGroupOptIn"> Aceitou entrar no grupo de captação <span style="color:#8696a0">(marque só depois do "sim")</span>
-      </label>
 
       <div style="display:flex;gap:12px">
         <button type="button" onclick="closeQuickProfModal()" style="flex:1;padding:12px;background:#f0f2f5;border:none;border-radius:8px;font-size:14px;font-weight:600;color:#54656f;cursor:pointer">Cancelar</button>
