@@ -65,6 +65,9 @@ if ($stateUf !== '' && !preg_match('/^[A-Z]{2}$/', $stateUf)) {
 $neighborhood = trim((string)($_POST['neighborhood'] ?? ''));
 // Vínculo opcional com o contato importado que originou o pré-cadastro.
 $importedContactId = (int)($_POST['imported_contact_id'] ?? 0);
+// Quem indicou o profissional e se ele já aceitou entrar no grupo de captação (ambos opcionais).
+$referredBy = mb_substr(trim((string)($_POST['referred_by'] ?? '')), 0, 160);
+$groupOptIn = (string)($_POST['group_opt_in'] ?? '') === '1';
 
 // Validações mínimas (pré-cadastro): nome e telefone são obrigatórios.
 if ($name === '') {
@@ -94,6 +97,8 @@ try { $db->exec("ALTER TABLE users ADD COLUMN professional_type VARCHAR(20) NOT 
 // UF/bairro/zona do profissional e vínculo do contato importado (DDL fora da transação).
 location_users_ensure_schema();
 try { $db->exec("ALTER TABLE imported_contacts ADD COLUMN user_id INT UNSIGNED NULL"); } catch (Throwable $e) {}
+try { $db->exec("ALTER TABLE users ADD COLUMN referred_by VARCHAR(160) NULL"); } catch (Throwable $e) {}
+try { $db->exec("ALTER TABLE users ADD COLUMN group_opt_in_at DATETIME NULL"); } catch (Throwable $e) {}
 
 // "force=1" pula a verificação de duplicados (a pessoa confirmou "cadastrar mesmo assim").
 $force = (string)($_POST['force'] ?? '') === '1';
@@ -243,6 +248,18 @@ try {
             error_log('[QUICK_PROF_CREATE] Falha ao gravar localização: ' . $e->getMessage());
         }
     }
+    // Indicação e aceite do grupo (best-effort: se falhar, o cadastro segue).
+    if ($referredBy !== '' || $groupOptIn) {
+        try {
+            $db->prepare('UPDATE users SET referred_by = :rb, group_opt_in_at = :oi WHERE id = :id')->execute([
+                'rb' => $referredBy !== '' ? $referredBy : null,
+                'oi' => $groupOptIn ? date('Y-m-d H:i:s') : null,
+                'id' => $newId,
+            ]);
+        } catch (Throwable $e) {
+            error_log('[QUICK_PROF_CREATE] Falha ao gravar indicação/aceite: ' . $e->getMessage());
+        }
+    }
     if ($importedContactId > 0) {
         try {
             $db->prepare('UPDATE imported_contacts SET user_id = :uid WHERE id = :id')->execute(['uid' => $newId, 'id' => $importedContactId]);
@@ -268,6 +285,8 @@ try {
         'email' => $email,
         'specialty' => $specialty,
         'city' => $city,
+        'referred_by' => $referredBy,
+        'group_opt_in' => $groupOptIn,
     ]);
 
     qc_json(true, 'Profissional pré-cadastrado com sucesso.', [

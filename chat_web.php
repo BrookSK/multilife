@@ -1711,7 +1711,7 @@ echo '<input type="email" name="operator_email" required style="width:100%;paddi
 echo '</div>';
 echo '</div>';
 
-echo '<div style="margin-bottom:16px">';
+echo '<div id="selectProfServiceBlock" style="margin-bottom:16px">';
 echo '<label style="display:block;margin-bottom:8px;font-weight:600;color:#111b21">Serviço *</label>';
 echo '<select name="specialty_service_id" id="selectProfSpecialtyServiceId" onchange="loadServiceDetails()" required style="width:100%;padding:12px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">';
 echo '<option value="">Selecione a especialidade primeiro...</option>';
@@ -1798,7 +1798,25 @@ try {
       </select>
 
       <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Cidade</label>
-      <input type="text" id="quickProfCity" placeholder="Ex: São Paulo" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:20px">
+      <input type="text" id="quickProfCity" placeholder="Ex: São Paulo" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
+
+      <div style="display:grid;grid-template-columns:90px 1fr;gap:12px;margin-bottom:14px">
+        <div>
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">UF</label>
+          <input type="text" id="quickProfState" maxlength="2" placeholder="SP" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;text-transform:uppercase">
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Bairro <span style="color:#8696a0;font-weight:400">(a zona sai do bairro)</span></label>
+          <input type="text" id="quickProfNeighborhood" placeholder="Ex: Tatuapé" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px">
+        </div>
+      </div>
+
+      <label style="display:block;margin-bottom:6px;font-weight:600;color:#111b21;font-size:14px">Quem indicou <span style="color:#8696a0;font-weight:400">(opcional)</span></label>
+      <input type="text" id="quickProfReferredBy" placeholder="Nome de quem passou o contato" style="width:100%;padding:11px;border:1px solid #d1d7db;border-radius:8px;font-size:14px;margin-bottom:14px">
+
+      <label style="display:flex;align-items:center;gap:8px;margin-bottom:20px;font-size:14px;color:#111b21;cursor:pointer">
+        <input type="checkbox" id="quickProfGroupOptIn"> Aceitou entrar no grupo de captação <span style="color:#8696a0">(marque só depois do "sim")</span>
+      </label>
 
       <div style="display:flex;gap:12px">
         <button type="button" onclick="closeQuickProfModal()" style="flex:1;padding:12px;background:#f0f2f5;border:none;border-radius:8px;font-size:14px;font-weight:600;color:#54656f;cursor:pointer">Cancelar</button>
@@ -1811,6 +1829,7 @@ try {
 function openQuickProfModal() {
   var modal = document.getElementById('quickProfModal');
   if (!modal) return;
+  quickProfResetExtra();
   var chatId = window.chatId || '';
   var chatName = window.chatName || '';
   var phone = chatId.replace('@s.whatsapp.net', '').replace('@c.us', '').replace('@g.us', '');
@@ -1824,6 +1843,10 @@ function openQuickProfModal() {
   if (elDup) { elDup.style.display = 'none'; elDup.innerHTML = ''; }
   modal.style.display = 'flex';
 }
+function quickProfResetExtra() {
+  ['quickProfState', 'quickProfNeighborhood', 'quickProfReferredBy'].forEach(function (id) { var e = document.getElementById(id); if (e) e.value = ''; });
+  var c = document.getElementById('quickProfGroupOptIn'); if (c) c.checked = false;
+}
 function closeQuickProfModal() {
   var modal = document.getElementById('quickProfModal');
   if (modal) modal.style.display = 'none';
@@ -1832,6 +1855,7 @@ function closeQuickProfModal() {
 function openQuickProfModalWith(name, phone) {
   var modal = document.getElementById('quickProfModal');
   if (!modal) return;
+  quickProfResetExtra();
   var digits = String(phone || '').replace(/[^0-9]/g, '');
   var elName = document.getElementById('quickProfName');
   var elPhone = document.getElementById('quickProfPhone');
@@ -1875,6 +1899,10 @@ function submitQuickProf(force) {
   fd.append('email', email);
   fd.append('specialty', specialty);
   fd.append('city', city);
+  fd.append('state', (document.getElementById('quickProfState') || {}).value || '');
+  fd.append('neighborhood', (document.getElementById('quickProfNeighborhood') || {}).value || '');
+  fd.append('referred_by', (document.getElementById('quickProfReferredBy') || {}).value || '');
+  if ((document.getElementById('quickProfGroupOptIn') || {}).checked) { fd.append('group_opt_in', '1'); }
   if (force) { fd.append('force', '1'); }
 
   fetch('/professional_quick_create_post.php', { method: 'POST', body: fd })
@@ -4176,13 +4204,27 @@ async function loadSpecialtyServices() {
         
         if (data.success && data.services) {
             serviceSelect.innerHTML = "<option value=\'\'>Selecione um serviço...</option>";
+            let defaultOption = null;
             data.services.forEach(service => {
                 const option = document.createElement("option");
                 option.value = service.id;
                 option.textContent = service.service_name + " - R$ " + parseFloat(service.base_value).toFixed(2);
                 option.dataset.value = service.base_value;
                 serviceSelect.appendChild(option);
+                // Serviço padrão da captação: Atendimento Domiciliar (R$ 0,00).
+                if (!defaultOption && /atendimento\s+domiciliar/i.test(String(service.service_name || "")) && parseFloat(service.base_value) === 0) {
+                    defaultOption = option;
+                }
             });
+            // Achou o padrão: já seleciona e esconde o campo (a equipe não precisa preencher).
+            // Não achou: o campo continua visível para escolher à mão.
+            const serviceBlock = document.getElementById("selectProfServiceBlock");
+            if (defaultOption) {
+                serviceSelect.value = defaultOption.value;
+                if (serviceBlock) serviceBlock.style.display = "none";
+            } else if (serviceBlock) {
+                serviceBlock.style.display = "";
+            }
         } else {
             serviceSelect.innerHTML = "<option value=\'\'>Nenhum serviço cadastrado para esta especialidade</option>";
         }

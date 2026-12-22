@@ -25,6 +25,8 @@ if (!in_array($professionalType, ['new', 'legacy'], true)) {
 // Garantir coluna (fallback)
 try { db()->exec("ALTER TABLE users ADD COLUMN is_test_professional TINYINT(1) NOT NULL DEFAULT 0"); } catch (Throwable $e) {}
 try { db()->exec("ALTER TABLE users ADD COLUMN professional_type VARCHAR(20) NOT NULL DEFAULT 'new'"); } catch (Throwable $e) {}
+try { db()->exec("ALTER TABLE users ADD COLUMN referred_by VARCHAR(160) NULL"); } catch (Throwable $e) {}
+try { db()->exec("ALTER TABLE users ADD COLUMN group_opt_in_at DATETIME NULL"); } catch (Throwable $e) {}
 location_users_ensure_schema(); // fora da transação (DDL)
 
 $phone = null;
@@ -93,6 +95,18 @@ try {
     } else {
         $stmt = db()->prepare('UPDATE users SET name = :name, email = :email, phone = :phone, specialty = :specialty, status = :status, is_test_professional = :is_test, professional_type = :prof_type WHERE id = :id');
         $stmt->execute(['name' => $name, 'email' => $email, 'phone' => $phone, 'specialty' => $specialty !== '' ? $specialty : null, 'status' => $status, 'is_test' => $isTestProfessional, 'prof_type' => $professionalType, 'id' => $id]);
+    }
+
+    // Captação: quem indicou e aceite do grupo (o formulário só envia 'referred_by' para profissionais).
+    if (array_key_exists('referred_by', $_POST)) {
+        $refBy = mb_substr(trim((string)$_POST['referred_by']), 0, 160);
+        $optIn = (string)($_POST['group_opt_in'] ?? '') === '1';
+        // Mantém a data original se já tinha aceitado; limpa se desmarcou.
+        db()->prepare('UPDATE users SET referred_by = :rb, group_opt_in_at = CASE WHEN :oi = 1 THEN COALESCE(group_opt_in_at, NOW()) ELSE NULL END WHERE id = :id')->execute([
+            'rb' => $refBy !== '' ? $refBy : null,
+            'oi' => $optIn ? 1 : 0,
+            'id' => $id,
+        ]);
     }
 
     // Localização de atendimento (grupos de captação por cidade/zona).

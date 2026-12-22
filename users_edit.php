@@ -19,7 +19,9 @@ try { db()->exec("ALTER TABLE users ADD COLUMN is_test_professional TINYINT(1) N
 try { db()->exec("ALTER TABLE users ADD COLUMN professional_type VARCHAR(20) NOT NULL DEFAULT 'new'"); } catch (Throwable $e) {}
 
 location_users_ensure_schema();
-$stmt = db()->prepare('SELECT id, name, email, phone, specialty, status, is_test_professional, professional_type, city, state, neighborhood, zone FROM users WHERE id = :id');
+try { db()->exec("ALTER TABLE users ADD COLUMN referred_by VARCHAR(160) NULL"); } catch (Throwable $e) {}
+try { db()->exec("ALTER TABLE users ADD COLUMN group_opt_in_at DATETIME NULL"); } catch (Throwable $e) {}
+$stmt = db()->prepare('SELECT id, name, email, phone, specialty, status, is_test_professional, professional_type, city, state, neighborhood, zone, referred_by, group_opt_in_at FROM users WHERE id = :id');
 $stmt->execute(['id' => $id]);
 $user = $stmt->fetch();
 
@@ -120,6 +122,14 @@ foreach (['Centro', 'Zona Norte', 'Zona Sul', 'Zona Leste', 'Zona Oeste'] as $z)
 }
 echo '</select></label></div>';
 echo '</div>';
+// Captação: quem indicou e aceite de entrar no grupo (só faz sentido para profissionais).
+if (in_array('profissional', $_editUserRoles, true)) {
+    echo '<div class="grid">';
+    echo '<div class="col6"><label>Quem indicou<input name="referred_by" maxlength="160" value="' . h((string)($user['referred_by'] ?? '')) . '" placeholder="Nome de quem passou o contato"></label></div>';
+    echo '<div class="col6"><label style="display:flex;align-items:center;gap:8px;margin-top:24px"><input type="checkbox" name="group_opt_in" value="1"' . (!empty($user['group_opt_in_at']) ? ' checked' : '') . '> Aceitou entrar no grupo de captação'
+        . (!empty($user['group_opt_in_at']) ? ' <span class="helpText">(desde ' . h(date('d/m/Y', strtotime((string)$user['group_opt_in_at']))) . ')</span>' : '') . '</label></div>';
+    echo '</div>';
+}
 echo '<label>Nova senha (opcional)<input type="password" name="password" minlength="8" placeholder="Deixe em branco para manter"></label>';
 echo '<label>Status<select name="status">';
 $st = (string)$user['status'];
