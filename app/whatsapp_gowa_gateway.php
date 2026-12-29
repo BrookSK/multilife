@@ -206,8 +206,19 @@ function wa_gowa_gateway(string $method, string $path, array $query = [], $body 
                 if ($id === '' || $jid === '') {
                     return wa_gw_error(400, 'Mensagem não informada.');
                 }
-                $res = wa_gowa_http('POST', '/message/' . rawurlencode($id) . '/revoke', [], ['phone' => $jid], $deviceId, 20);
+                // Mesmo número usado no envio (com ou sem o 9); em grupo grande o WhatsApp demora
+                $jid = wa_gowa_resolve_jid($deviceId, $jid)['jid'];
+                $res = wa_gowa_http('POST', '/message/' . rawurlencode($id) . '/revoke', [], ['phone' => $jid], $deviceId, str_ends_with($jid, '@g.us') ? 90 : 30);
                 return wa_gowa_ok($res) ? wa_gw_resp(201, ['key' => ['id' => $id, 'remoteJid' => $jid, 'fromMe' => true], 'status' => 'REVOKED']) : wa_gw_gowa_error($res, 'Não foi possível apagar');
+            case 'chat/deleteMessageForMe':
+                $id = (string)($body['id'] ?? '');
+                $jid = wa_gowa_phone((string)($body['remoteJid'] ?? ''));
+                if ($id === '' || $jid === '') {
+                    return wa_gw_error(400, 'Mensagem não informada.');
+                }
+                $jid = wa_gowa_resolve_jid($deviceId, $jid)['jid'];
+                $res = wa_gowa_http('POST', '/message/' . rawurlencode($id) . '/delete', [], ['phone' => $jid], $deviceId, 20);
+                return wa_gowa_ok($res) ? wa_gw_resp(200, ['key' => ['id' => $id, 'remoteJid' => $jid], 'status' => 'DELETED']) : wa_gw_gowa_error($res, 'Não foi possível apagar no celular');
             case 'chat/updateMessage':
                 $key = is_array($body['key'] ?? null) ? $body['key'] : [];
                 $id = (string)($key['id'] ?? '');

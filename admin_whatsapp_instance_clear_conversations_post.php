@@ -111,6 +111,12 @@ try {
                      AND NOT EXISTS (SELECT 1 FROM chat_contacts cc WHERE cc.remote_jid = cci.chat_id)");
     } catch (Throwable $e) { /* tabela pode não existir em alguns ambientes */ }
 
+    try {
+        // Original das mensagens apagadas no chat (app/chat_delete.php) sem a mensagem correspondente
+        $db->exec("DELETE d FROM chat_deleted_messages d
+                   WHERE NOT EXISTS (SELECT 1 FROM chat_messages cm WHERE cm.id = d.message_id)");
+    } catch (Throwable $e) { /* a tabela só existe depois da primeira mensagem apagada */ }
+
     audit_log('clear_conversations', 'whatsapp_instances', $instance, null, [
         'instance' => $instance,
         'deleted_messages' => $delMessages,

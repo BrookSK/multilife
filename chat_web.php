@@ -890,12 +890,12 @@ try {
                     cc.status,
                     COALESCE(
                         (SELECT MAX(cm2.message_timestamp) FROM chat_messages cm2 WHERE cm2.remote_jid = cc.remote_jid
-                            AND (cm2.instance_name IN ($listInstPh) OR cm2.instance_name IS NULL)),
+                            AND (cm2.instance_name IN ($listInstPh) OR cm2.instance_name IS NULL)" . chat_not_hidden_sql('cm2.message_type') . "),
                         cc.last_message_timestamp
                     ) as lastMsgTimestamp,
                     COALESCE(
                         (SELECT cm3.message_text FROM chat_messages cm3 WHERE cm3.remote_jid = cc.remote_jid
-                            AND (cm3.instance_name IN ($listInstPh) OR cm3.instance_name IS NULL)
+                            AND (cm3.instance_name IN ($listInstPh) OR cm3.instance_name IS NULL)" . chat_not_hidden_sql('cm3.message_type') . "
                             ORDER BY cm3.message_timestamp DESC, cm3.id DESC LIMIT 1),
                         cc.last_message_text
                     ) as lastMsgText,
@@ -936,7 +936,7 @@ try {
                             SELECT remote_jid, instance_name, MAX(id) AS last_id,
                                    SUM(CASE WHEN from_me = 0 AND is_read = 0 THEN 1 ELSE 0 END) AS unread
                             FROM chat_messages
-                            WHERE remote_jid IN ($phJ) AND instance_name IN ($phI)
+                            WHERE remote_jid IN ($phJ) AND instance_name IN ($phI)" . chat_not_hidden_sql() . "
                             GROUP BY remote_jid, instance_name
                         ) x ON x.last_id = cm.id
                     ");
@@ -1035,7 +1035,7 @@ if (!empty($selectedChat) && !$chatListOnly) {
                 send_error as sendError" : '') . (chat_forward_column() ? ",
                 is_forwarded as isForwarded" : '') . "
             FROM chat_messages
-            WHERE remote_jid = ?" . $msgInstSql . "
+            WHERE remote_jid = ?" . $msgInstSql . chat_not_hidden_sql() . "
             ORDER BY message_timestamp ASC, id ASC
         ");
         $stmt->execute(array_merge([$selectedChat], $msgInstParams));
@@ -1422,6 +1422,19 @@ echo '</form>';
 echo '</div>';
 echo '</div>';
 echo '</div>';
+
+// Modal: Apagar mensagem (chat_web_functions.js → chatDelete*; chat_delete_post.php)
+echo '<div id="deleteMsgModal" class="wa-fwd-modal" data-max-age="' . CHAT_DELETE_ALL_MAX_AGE . '" onclick="if(event.target===this)chatDeleteClose()">';
+echo '<div class="wa-fwd-box" role="dialog" aria-modal="true" aria-labelledby="delTitle" style="max-width:420px">';
+echo '<div class="wa-fwd-head"><h2 id="delTitle">Apagar mensagem?</h2><button type="button" onclick="chatDeleteClose()" style="background:none;border:none;font-size:24px;cursor:pointer;color:#54656f" aria-label="Fechar">&times;</button></div>';
+echo '<div class="wa-fwd-body">';
+echo '<div class="wa-fwd-preview" id="delPreview"></div>';
+echo '<button type="button" class="wa-del-opt" id="delForAll" onclick="chatDeleteSend(\'all\')"><b>Apagar para todos</b><span id="delForAllHint"></span></button>';
+echo '<button type="button" class="wa-del-opt" id="delForMe" onclick="chatDeleteSend(\'me\')"><b>Apagar para mim</b><span>Some do sistema (para toda a equipe) e do celular deste WhatsApp. A outra pessoa continua vendo.</span></button>';
+echo '</div>';
+echo '<div class="wa-fwd-foot"><div class="wa-fwd-msg" id="delMsg" role="status"></div>'
+    . '<button type="button" class="wa-fwd-cancel" id="delCancel" onclick="chatDeleteClose()">Cancelar</button></div>';
+echo '</div></div>';
 
 // Modal: Encaminhar mensagem (chat_web_functions.js → chatForward*; envio em chat_forward_post.php)
 echo '<div id="forwardModal" class="wa-fwd-modal" onclick="if(event.target===this)chatForwardClose()">';
@@ -2219,6 +2232,12 @@ echo '.wa-fwd-btn{flex:0 0 30px;width:30px;height:30px;border-radius:50%;border:
 echo '.wa-fwd-btn svg{width:16px;height:16px}';
 echo '.whatsapp-message.out .wa-fwd-btn{order:-1}';
 echo '.whatsapp-message:hover .wa-fwd-btn,.wa-fwd-btn:focus-visible{opacity:1}.wa-fwd-btn:hover{background:rgba(0,168,132,.15);color:#008069}';
+// Apagar mensagem (chatDelete* em chat_web_functions.js): botão igual ao de encaminhar
+echo '.wa-fwd-btn.wa-del-btn:hover{background:rgba(180,35,24,.12);color:#b42318}';
+echo '.wa-deleted-text{font-size:14px;font-style:italic;color:#667781}';
+echo '.wa-del-opt{display:block;width:100%;text-align:left;padding:12px 14px;margin-top:8px;border:1px solid #d1d7db;border-radius:8px;background:#fff;cursor:pointer;font-family:inherit}';
+echo '.wa-del-opt b{display:block;font-size:14px;color:#b42318}.wa-del-opt span{display:block;font-size:12px;color:#667781;margin-top:2px;line-height:1.4}';
+echo '.wa-del-opt:hover:not(:disabled){background:#fef3f2;border-color:#fda29b}.wa-del-opt:disabled{cursor:not-allowed;background:#f7f8fa}.wa-del-opt:disabled b{color:#98a2b3}';
 echo '.wa-fwd-label{font-size:12px;font-style:italic;color:#667781;margin-bottom:3px}';
 echo '.wa-fwd-modal{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:none;align-items:center;justify-content:center}';
 echo '.wa-fwd-modal.show{display:flex}';
@@ -3184,6 +3203,12 @@ if (empty($selectedChat)) {
                 echo '<div class="whatsapp-system-msg"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . $domTs . '><span>' . h((string)$messageText) . ($timestamp !== '' ? ' · ' . h($timestamp) : '') . '</span></div>';
                 continue;
             }
+            // Apagada para todos (app/chat_delete.php): só o aviso, como no WhatsApp
+            if ($messageType === 'deleted') {
+                echo '<div class="whatsapp-message wa-msg-deleted ' . $messageClass . '"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . ' data-row-id="' . (int)$msg['id'] . '"' . $domTs . '>'
+                    . '<div class="whatsapp-message-bubble"><div class="wa-deleted-text">' . h(CHAT_DELETED_TEXT) . '</div><div class="whatsapp-message-time">' . h($timestamp) . '</div></div></div>';
+                continue;
+            }
             echo '<div class="whatsapp-message ' . $messageClass . '"' . ($domMsgKey !== '' ? ' data-msg-id="' . h($domMsgKey) . '"' : '') . (!empty($msg['id']) ? ' data-row-id="' . (int)$msg['id'] . '"' : '') . $domTs . '>';
             echo '<div class="whatsapp-message-bubble">';
             
@@ -3399,8 +3424,8 @@ if (empty($selectedChat)) {
                 echo '</div>';
             }
             
-            // O botão Encaminhar é posto ao lado do balão pelo chat_web_functions.js
-            // (chatForwardEnsureButtons), também nas mensagens recém-enviadas.
+            // Os botões Encaminhar e Apagar são postos ao lado do balão pelo chat_web_functions.js
+            // (chatForwardEnsureButtons e chatDeleteEnsureButtons), também nas mensagens recém-enviadas.
             echo '<div class="whatsapp-message-time">' . h($timestamp) . '</div>';
             // API oficial: a Meta avisou que não entregou (ex.: fora das 24 h, número sem WhatsApp)
             if ($isFromMe && !empty($msg['sendError'])) {

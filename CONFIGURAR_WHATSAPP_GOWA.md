@@ -51,7 +51,10 @@ Use o passo **4. Teste de envio** para mandar uma mensagem e conferir a cópia n
 
 ## Como fica cada parte
 
-- **Chat ao Vivo**: texto, resposta citando mensagem, imagem, vídeo, áudio (o áudio gravado no navegador vira nota de voz), documento, contato, localização, reação, editar e apagar para todos.
+- **Chat ao Vivo**: texto, resposta citando mensagem, imagem, vídeo, áudio (o áudio gravado no navegador vira nota de voz), documento, contato, localização, reação, editar e apagar (botão da lixeira ao lado da mensagem):
+  - **Apagar para todos**: só mensagem enviada por nós, até cerca de 2 dias e meio depois do envio (prazo do WhatsApp).
+  - **Apagar para mim**: some do sistema e do celular daquele WhatsApp; a outra pessoa continua vendo.
+  - O conteúdo original fica guardado em `chat_deleted_messages`, com quem apagou e quando.
 - **Mensagens recebidas**: o GOWA já baixa a mídia; o sistema copia o arquivo para `uploads/chat_media` depois de responder ao webhook. Mensagem apagada pelo contato fica guardada no sistema (só aparece no log).
 - **Captação**: igual ao Baileys, em grupo. A reação do profissional chega como evento próprio do GOWA (`message.reaction`, com o id da mensagem reagida) e registra o interesse na Lista de Espera.
 - **Proteções de grupo** (as mesmas do serviço Baileys):

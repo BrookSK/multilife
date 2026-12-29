@@ -37,7 +37,7 @@ try {
                sender_name, external_message_id
         FROM chat_messages
         WHERE remote_jid = ?
-          AND message_timestamp > ?" . $instSql . "
+          AND message_timestamp > ?" . $instSql . chat_not_hidden_sql() . "
         ORDER BY message_timestamp ASC, id ASC
         LIMIT 50
     ");

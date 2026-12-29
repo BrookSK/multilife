@@ -108,6 +108,7 @@ $tablesToTruncate = [
     
     // Chat / WhatsApp
     'chat_messages',
+    'chat_deleted_messages',
     'chat_contacts',
     'chat_conversations',
     'chat_groups',

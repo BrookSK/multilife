@@ -1015,6 +1015,8 @@ function checkForNewMessages() {
       if (Array.isArray(data.failed) && data.failed.length) {
         chatMarkFailed(data.failed);
       }
+      // Apagadas por outra aba ou por outro atendente
+      if (Array.isArray(data.deleted)) data.deleted.forEach(chatDeleteApply);
       if (data.messages && data.messages.length > 0) {
         const container = document.getElementById('messagesContainer');
         if (!container) return;
@@ -1096,6 +1098,11 @@ function appendMessageToDOM(msg) {
   // Aviso do WhatsApp no grupo (entrou/saiu pelo link): igual ao PHP de chat_web.php
   if (messageType === 'system') {
     chatInsertByTime(container, '<div class="whatsapp-system-msg"' + (dedupKey ? ' data-msg-id="' + escapeHtml(dedupKey) + '"' : '') + (msg.id ? ' data-row-id="' + escapeHtml(String(msg.id)) + '"' : '') + '><span>' + escapeHtml(msg.message_text || '') + (timestamp ? ' · ' + escapeHtml(timestamp) : '') + '</span></div>', msg.message_timestamp);
+    return;
+  }
+  // Apagada para todos: só o aviso, igual ao PHP de chat_web.php
+  if (messageType === 'deleted') {
+    chatInsertByTime(container, '<div class="whatsapp-message wa-msg-deleted ' + messageClass + '"' + (dedupKey ? ' data-msg-id="' + escapeHtml(dedupKey) + '"' : '') + (msg.id ? ' data-row-id="' + escapeHtml(String(msg.id)) + '"' : '') + '><div class="whatsapp-message-bubble">' + chatDeletedBubble(timestamp) + '</div></div>', msg.message_timestamp);
     return;
   }
   const text = msg.message_text || '';
@@ -1658,10 +1665,10 @@ var CHAT_FWD_MAX = 5;
 // na resposta do envio): um observador põe o botão assim que o id aparece.
 function chatForwardEnsureButtons(root) {
   var scope = root || document;
-  var list = scope.querySelectorAll ? scope.querySelectorAll('.whatsapp-message[data-row-id]') : [];
+  var list = scope.querySelectorAll ? scope.querySelectorAll('.whatsapp-message[data-row-id]:not(.wa-msg-deleted)') : [];
   for (var i = 0; i < list.length; i++) {
     var el = list[i];
-    if (el.querySelector(':scope > .wa-fwd-btn')) continue;
+    if (el.querySelector(':scope > .wa-fwd-btn:not(.wa-del-btn)')) continue;
     var b = document.createElement('button');
     b.type = 'button';
     b.className = 'wa-fwd-btn';
@@ -1678,16 +1685,29 @@ function chatForwardEnsureButtons(root) {
     var box = document.getElementById('messagesContainer');
     if (!box) return;
     chatForwardEnsureButtons(box);
+    chatDeleteEnsureButtons(box);
     if (!window.MutationObserver) return;
     var pending = false;
     new MutationObserver(function () {
       if (pending) return;
       pending = true;
-      setTimeout(function () { pending = false; chatForwardEnsureButtons(box); }, 50);
+      setTimeout(function () { pending = false; chatForwardEnsureButtons(box); chatDeleteEnsureButtons(box); }, 50);
     }).observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-row-id'] });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();
+
+// Prévia para os pop-ups: texto do balão ou o tipo do arquivo
+function chatMsgPreview(wrap) {
+  var bubble = wrap.querySelector('.whatsapp-message-bubble');
+  if (!bubble) return 'Mensagem';
+  var txtEl = bubble.querySelector('.whatsapp-message-text') || bubble.querySelector('.wa-deleted-text');
+  var preview = txtEl ? txtEl.textContent.trim() : '';
+  var kind = bubble.querySelector('img') ? '📷 Imagem' : (bubble.querySelector('video') ? '🎬 Vídeo' : (bubble.querySelector('audio') ? '🎤 Áudio'
+    : (bubble.querySelector('a[download]') ? '📄 Documento' : '')));
+  if (kind) { preview = kind + (preview ? ': ' + preview : ''); }
+  return preview || 'Mensagem';
+}
 
 function chatForwardOpen(btn) {
   var wrap = btn && btn.closest ? btn.closest('.whatsapp-message') : null;
@@ -1697,16 +1717,7 @@ function chatForwardOpen(btn) {
   chatFwd.rowId = rowId;
   chatFwd.picked = {};
   chatFwd.sending = false;
-  // Prévia: texto do balão ou o tipo do arquivo
-  var bubble = wrap.querySelector('.whatsapp-message-bubble');
-  var txtEl = bubble ? bubble.querySelector('.whatsapp-message-text') : null;
-  var preview = txtEl ? txtEl.textContent.trim() : '';
-  if (bubble) {
-    var kind = bubble.querySelector('img') ? '📷 Imagem' : (bubble.querySelector('video') ? '🎬 Vídeo' : (bubble.querySelector('audio') ? '🎤 Áudio'
-      : (bubble.querySelector('a[download]') ? '📄 Documento' : '')));
-    if (kind) { preview = kind + (preview ? ': ' + preview : ''); }
-  }
-  document.getElementById('fwdPreview').textContent = preview || 'Mensagem';
+  document.getElementById('fwdPreview').textContent = chatMsgPreview(wrap);
   var sel = document.getElementById('fwdInstance');
   var cur = (typeof chatCurrentInstance === 'function') ? chatCurrentInstance() : '';
   if (sel && cur) {
@@ -1858,3 +1869,120 @@ function chatForwardSend() {
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape') { var m = document.getElementById('forwardModal'); if (m && m.classList.contains('show')) chatForwardClose(); }
 });
+
+// ============================================================================
+// APAGAR MENSAGEM (para mim / para todos). Backend: chat_delete_post.php, que confere
+// de novo o prazo e o dono da mensagem. "Para todos" só muda a tela depois que o
+// WhatsApp aceita.
+// ============================================================================
+var chatDel = { rowId: 0, sending: false };
+
+function chatDeleteEnsureButtons(root) {
+  root.querySelectorAll('.whatsapp-message[data-row-id]').forEach(function (el) {
+    if (el.querySelector(':scope > .wa-del-btn')) return;
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wa-fwd-btn wa-del-btn';
+    b.title = 'Apagar';
+    b.setAttribute('aria-label', 'Apagar mensagem');
+    b.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></svg>';
+    b.addEventListener('click', function (ev) { ev.stopPropagation(); chatDeleteOpen(this); });
+    el.appendChild(b);
+  });
+}
+
+function chatDeleteOpen(btn) {
+  var wrap = btn.closest('.whatsapp-message');
+  var modal = document.getElementById('deleteMsgModal');
+  if (!wrap || !modal || chatDel.sending) return;
+  chatDel.rowId = parseInt(wrap.getAttribute('data-row-id') || '0', 10);
+  document.getElementById('delPreview').textContent = chatMsgPreview(wrap);
+  var age = Math.floor(Date.now() / 1000) - (parseInt(wrap.getAttribute('data-ts') || '0', 10) || 0);
+  var blocked = '';
+  if (wrap.classList.contains('wa-msg-deleted')) blocked = 'Esta mensagem já foi apagada para todos.';
+  else if (!wrap.classList.contains('out')) blocked = 'Só dá para apagar para todos as mensagens enviadas por você.';
+  else if (age > parseInt(modal.getAttribute('data-max-age'), 10)) blocked = 'Passou do prazo do WhatsApp para apagar para todos (cerca de 2 dias e meio).';
+  document.getElementById('delForAll').setAttribute('data-blocked', blocked ? '1' : '');
+  document.getElementById('delForAllHint').textContent = blocked || 'Some do WhatsApp da outra pessoa também. Fica o aviso "Mensagem apagada".';
+  chatDeleteBusy(false);
+  chatDeleteMsg('', '');
+  modal.classList.add('show');
+}
+
+function chatDeleteClose() {
+  var modal = document.getElementById('deleteMsgModal');
+  if (modal && !chatDel.sending) modal.classList.remove('show');
+}
+
+function chatDeleteMsg(text, cls) {
+  var el = document.getElementById('delMsg');
+  el.className = 'wa-fwd-msg' + (cls ? ' ' + cls : '');
+  el.textContent = text;
+}
+
+function chatDeleteBusy(on) {
+  chatDel.sending = on;
+  var all = document.getElementById('delForAll');
+  all.disabled = on || all.getAttribute('data-blocked') === '1';
+  document.getElementById('delForMe').disabled = on;
+  document.getElementById('delCancel').disabled = on;
+}
+
+function chatDeleteSend(scope) {
+  if (chatDel.sending || !chatDel.rowId) return;
+  chatDeleteBusy(true);
+  chatDeleteMsg('Apagando…', '');
+  var fd = new FormData();
+  fd.append('message_id', String(chatDel.rowId));
+  fd.append('scope', scope);
+  fetch('/chat_delete_post.php', { method: 'POST', body: fd, credentials: 'same-origin' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      chatDeleteBusy(false);
+      if (!d || !d.ok) {
+        chatDeleteMsg((d && d.error) || 'Não foi possível apagar a mensagem.', 'err');
+        return;
+      }
+      chatDeleteApply(d);
+      refreshChatList({ force: true });
+      if (d.warning) {
+        // Já saiu da tela: só resta fechar depois de ler o aviso
+        document.getElementById('delForAll').disabled = true;
+        document.getElementById('delForMe').disabled = true;
+        chatDeleteMsg(d.warning, 'err');
+      } else {
+        chatDeleteClose();
+      }
+    })
+    .catch(function () {
+      chatDeleteBusy(false);
+      chatDeleteMsg('Sem resposta do servidor. Atualize a página (F5) para ver se a mensagem foi apagada.', 'err');
+    });
+}
+
+function chatDeletedBubble(time) {
+  return '<div class="wa-deleted-text">🚫 Mensagem apagada</div><div class="whatsapp-message-time">' + escapeHtml(time) + '</div>';
+}
+
+// Reflete na conversa aberta uma mensagem apagada: {key, row_id, scope}
+function chatDeleteApply(d) {
+  var container = document.getElementById('messagesContainer');
+  if (!container) return;
+  var esc = function (v) { return (window.CSS && CSS.escape) ? CSS.escape(String(v)) : String(v); };
+  var el = container.querySelector('.whatsapp-message[data-row-id="' + esc(d.row_id) + '"]')
+    || container.querySelector('.whatsapp-message[data-msg-id="' + esc(d.key) + '"]');
+  if (!el) return;
+  if (d.scope === 'me') { el.remove(); return; }
+  if (el.classList.contains('wa-msg-deleted')) return;
+  var ts = parseInt(el.getAttribute('data-ts') || '0', 10);
+  el.classList.add('wa-msg-deleted');
+  el.removeAttribute('data-raw-text');
+  var fwd = el.querySelector(':scope > .wa-fwd-btn:not(.wa-del-btn)');
+  if (fwd) fwd.remove();
+  el.querySelector('.whatsapp-message-bubble').innerHTML = chatDeletedBubble(ts ? formatTimestamp(ts) : '');
+}
+
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') chatDeleteClose();
+});
+

@@ -321,6 +321,7 @@ function wa_route_is_group_call(string $path, $body): bool
             case 'getBase64FromMediaMessage':
                 return $isG($b['message']['key']['remoteJid'] ?? null);
             case 'deleteMessageForEveryone':
+            case 'deleteMessageForMe':
             case 'updateMessage':
                 return $isG($b['remoteJid'] ?? null) || $isG($b['key']['remoteJid'] ?? null);
             case 'markMessageAsRead':
