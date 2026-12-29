@@ -98,6 +98,9 @@ function chat_forward_load(int $userId, int $messageId): array
     if ($type === 'system') {
         return ['ok' => false, 'error' => 'Aviso do WhatsApp não pode ser encaminhado.'];
     }
+    if ($type === 'deleted' || $type === 'deleted_me') {
+        return ['ok' => false, 'error' => 'Esta mensagem foi apagada.'];
+    }
     return ['ok' => true, 'error' => '', 'msg' => $msg];
 }
 

@@ -1231,6 +1231,12 @@ final class WhatsAppApi
         return $this->request('DELETE', '/chat/deleteMessageForEveryone/' . $this->inst(), [], $key);
     }
 
+    /** Apaga só do nosso WhatsApp ("apagar para mim"). Só o GOWA tem esta rota. */
+    public function deleteMessageForMe(array $key): array
+    {
+        return $this->request('DELETE', '/chat/deleteMessageForMe/' . $this->inst(), [], $key);
+    }
+
     public function updateMessage(int $number, string $text, array $key): array
     {
         return $this->request('POST', '/chat/updateMessage/' . $this->inst(), [], [

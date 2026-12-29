@@ -65,7 +65,7 @@ try {
             is_forwarded" : '') . "
         FROM chat_messages
         WHERE remote_jid = ?
-          AND " . $cursorSql . $instSql . "
+          AND " . $cursorSql . $instSql . chat_not_hidden_sql() . "
         ORDER BY id ASC
         LIMIT 50
     ");
@@ -132,6 +132,7 @@ try {
         'last_timestamp' => $lastTimestamp,
         'last_id'        => $lastIdOut,
         'failed'         => $failed,
+        'deleted'        => chat_delete_recent($chatId),
     ]);
 } catch (Exception $e) {
     error_log('Erro no chat_poll_messages: ' . $e->getMessage());
